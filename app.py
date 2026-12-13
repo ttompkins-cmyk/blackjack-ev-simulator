@@ -1,4 +1,4 @@
-"""Blackjack EV Simulator v3.1 | Single-file deployment edition.
+"""Blackjack EV Simulator v3.2 | Single-file deployment edition.
 
 The V3 engine, BJA rules, settings and Streamlit interface are bundled here.
 No local Python-module imports are required. Run: streamlit run app.py
@@ -226,7 +226,7 @@ def validate(r: Rules, c: SimConfig) -> None:
     if not math.isfinite(r.rounds_per_hour) or not 1/7<=r.rounds_per_hour<=2100: raise ValueError("Table rounds per hour must be between 1/7 and 2100.")
     if r.blackjack_pay not in (1.2,1.5): raise ValueError("Blackjack payout must be 3:2 or 6:5.")
     if type(c.seed) is not int or not 0<=c.seed<=2**31-1: raise ValueError("Seed must be an integer from 0 to 2,147,483,647.")
-    if type(c.rounds) is not int or not 1<=c.rounds<=2_000_000: raise ValueError("Simulation must contain 1 to 2,000,000 rounds.")
+    if type(c.rounds) is not int or not 1<=c.rounds<=MAX_ROUNDS: raise ValueError(f"Simulation must contain 1 to {MAX_ROUNDS:,} rounds.")
     if set(c.bets)!=set(COUNTS) or any(not math.isfinite(x) or x<0 or x>1_000_000 for x in c.bets.values()): raise ValueError("Each count needs a finite non-negative dollar bet (maximum $1,000,000).")
     if set(c.count_tags)!=set(RANKS) or any(not math.isfinite(x) or abs(x)>100 for x in c.count_tags.values()): raise ValueError("Provide a finite tag (-100 to 100) for every rank.")
     if not math.isfinite(c.initial_count) or c.count_mode not in ("True count","Running count") or c.rounding not in ROUNDING or c.divisor not in ("Unseen cards","Physical shoe"): raise ValueError("Invalid counting configuration.")
@@ -428,7 +428,7 @@ class Hand:
     @property
     def is_natural(self): return not self.from_split and natural(self.cards)
 
-@dataclass
+@dataclass(slots=True)
 class RoundResult:
     profit:float=0.
     initial_action:float=0.
@@ -570,50 +570,304 @@ def _sigma_and_se(clusters,profits,n,mean):
         v=statistics.variance(profits) if n>1 else 0.
     return math.sqrt(max(0.,v)),k
 
+# ==========================================================================
+# HIGH-THROUGHPUT SIMULATION CORE
+# ==========================================================================
+# Numeric ranks retain the original shuffled ordering and distinguish mixed
+# ten-value pairs. The reference Shoe/play_round functions remain available
+# for fixed-shoe testing and auditability.
+_VALUES = (0, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 10, 10, 1)
+_UP_INDEX = (0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 9)
+_RANK_INDEX = dict(zip(RANKS, range(2, 15)))
+_HARD_ROW = tuple(max(4, min(20, n))-4 for n in range(32))
+_SOFT_ROW = tuple(17+max(12, min(20, n))-12 for n in range(32))
+_PAIR_OFFSET = 26
+MAX_ROUNDS = 100_000_000
+
+class _FastShoe:
+    __slots__ = ("rng", "template", "cards", "size", "position", "running_count",
+                 "hidden", "tags", "initial", "unseen", "true_mode", "rounding")
+    def __init__(self, r, c, rng):
+        self.rng = rng
+        self.template = list(range(2, 15)) * (4*r.decks)
+        self.size = len(self.template)
+        self.tags = (0., 0., *(c.count_tags[k] for k in RANKS))
+        self.initial = float(c.initial_count)
+        self.unseen = c.divisor == "Unseen cards"
+        self.true_mode = c.count_mode == "True count"
+        self.rounding = ROUNDING.index(c.rounding)
+        self.shuffle()
+    def shuffle(self):
+        self.cards = self.template.copy()
+        self.rng.shuffle(self.cards)
+        self.position = 0
+        self.running_count = self.initial
+        self.hidden = 0
+    def deal(self, exposed=True):
+        pos = self.position
+        if pos >= self.size:
+            raise ShoeExhausted("Shoe exhausted during a round.")
+        card = self.cards[pos]
+        self.position = pos+1
+        if exposed:
+            self.running_count += self.tags[card]
+        else:
+            self.hidden += 1
+        return card
+    def expose(self, card):
+        if self.hidden <= 0:
+            raise RuntimeError("No hidden card to expose.")
+        self.hidden -= 1
+        self.running_count += self.tags[card]
+    def true_count(self):
+        n = self.size-self.position+(self.hidden if self.unseen else 0)
+        return self.running_count*52/max(1,n)
+    def bucket(self, true=None):
+        x = (self.true_count() if true is None else true) if self.true_mode else self.running_count
+        # Clamp before conversion to keep arbitrarily high counts in the tail bins.
+        if x >= 10: return 10
+        if x <= -10: return -10
+        if self.rounding == 0: return int(x)
+        if self.rounding == 1: return math.floor(x)
+        return int(math.copysign(math.floor(abs(x)+0.5),x))
+
+class _FastPlan:
+    """Compile chart cells and ordered thresholds once; common static cells
+    need no count calculation at all. Dynamic cells retain raw TC/RC semantics."""
+    __slots__ = ("play", "surr", "insurance", "true_mode")
+    def __init__(self, r, c):
+        ref = StrategyPlan(r,c)
+        self.true_mode = c.count_mode == "True count"
+        def basis_index(basis):
+            return 0 if basis=="True count" or (basis=="Selected count" and self.true_mode) else 2 if basis=="Integer bucket" else 1
+        def rules(section,row,up):
+            return tuple((basis_index(d.basis),OPS[d.comparison],d.index,d.action,d.otherwise)
+                         for d in ref.index.get((section,row,up),()))
+        play=[]; surr=[]
+        for row in ALL_ROWS:
+            for up in UPCARDS:
+                base=ref.base[row][up]
+                dev=rules("Play",row,up)
+                overrides=tuple(c.strategy.get(tc,{}).get(row,{}).get(up) for tc in COUNTS)
+                play.append((base,dev,overrides if any(x is not None for x in overrides) else None)
+                            if dev or any(x is not None for x in overrides) else base)
+                # Surrender is evaluated only for initial hands. Build the
+                # combination of total and pair rules with original precedence.
+                if row.startswith("P"):
+                    totalrow=row_for_hand([row[1:],row[1:]],False)
+                else:
+                    totalrow=row
+                orig=row if row=="P8" else totalrow
+                base="Surrender" if c.baseline==BASELINES[0] and bja_surrender(r,orig,up) else "Play"
+                dev=(() if row=="P8" else rules("Surrender",totalrow,up)) + (rules("Surrender",row,up) if row!=totalrow else ())
+                surr.append((base,dev,None) if dev else base)
+        self.play=tuple(play); self.surr=tuple(surr)
+        if c.insurance_mode == "Never": self.insurance = None
+        elif c.insurance_mode == "Legacy buckets": self.insurance = (2, frozenset(c.insurance))
+        else: self.insurance=(basis_index(c.insurance_basis),c.insurance_threshold)
+    @staticmethod
+    def resolve(cell, shoe):
+        if isinstance(cell,str): return cell
+        a,rules,overrides=cell
+        # Only dynamic chart cells calculate these values.
+        tc=shoe.true_count(); rc=shoe.running_count; bucket=shoe.bucket(tc)
+        vals=(tc,rc,bucket)
+        for idx,op,index,yes,no in rules:
+            x=yes if op(vals[idx],index) else no
+            if x!="Auto": a=x
+        if overrides is not None:
+            x=overrides[bucket+10]
+            if x is not None: a=x
+        return a
+    def insured(self, shoe):
+        if self.insurance is None: return False
+        basis,threshold=self.insurance
+        if isinstance(threshold,frozenset): return shoe.bucket() in threshold
+        value=shoe.true_count() if basis==0 else shoe.running_count if basis==1 else shoe.bucket()
+        return value>=threshold
+
+def _fast_round(shoe, r, plan, bet):
+    """Exact round simulation without repeated list scans or hand allocations."""
+    n=r.hands_at_once
+    rr=RoundResult(initial_action=bet*n,main_action=bet*n)
+    deal=shoe.deal; expose=shoe.expose
+    positive=bet>0
+    # The dealing order, including deferred split siblings, matches play_round.
+    first=[deal() for _ in range(n)]
+    up=deal(); dv=_VALUES[up]; u=_UP_INDEX[up]
+    hands=[(a,deal(),i,bet,False,False) for i,a in enumerate(first)]
+    hole=deal(False) if r.procedure!=PROCEDURES[2] else 0
+    insurance=bet*n/2 if up==14 and plan.insured(shoe) else 0.
+    rr.insurance_action=insurance
+    dealer_bj=bool(hole and dv+_VALUES[hole]==11 and (up==14 or hole==14))
+    def record(p,w):
+        rr.profit+=p
+        if w<=0: return
+        rr.finals+=1
+        if p>0: rr.wins+=1
+        elif p<0: rr.losses+=1
+        else: rr.pushes+=1
+    if positive:
+        rr.blackjacks=sum(_VALUES[a]+_VALUES[b]==11 and (a==14 or b==14) for a,b,*_ in hands)
+    if r.procedure==PROCEDURES[0] and dealer_bj:
+        expose(hole)
+        for a,b,*_ in hands:
+            record(0. if _VALUES[a]+_VALUES[b]==11 and (a==14 or b==14) else -bet,bet)
+        rr.insurance_profit=2*insurance
+        rr.profit+=rr.insurance_profit
+        return rr
+    pending=hands[::-1]; completed=[]; created=[1]*n
+    play=plan.play; surr=plan.surr; resolve=plan.resolve
+    unrestricted=r.double_rule==DOUBLE_RULES[0]
+    min_double=9 if r.double_rule==DOUBLE_RULES[1] else 10
+    while pending:
+        a,b,root,wager,split,split_aces=pending.pop()
+        if not b: b=deal()
+        av=_VALUES[a]; bv=_VALUES[b]
+        hard=av+bv; ace=(a==14 or b==14); size=2
+        soft=ace and hard<=11
+        total=hard+10 if soft else hard
+        natural_hand=not split and total==21
+        surrendered=False; did_split=False
+        while total<21:
+            totalrow=_SOFT_ROW[total] if soft else _HARD_ROW[total]
+            pair=size==2 and av==bv
+            row=(_PAIR_OFFSET+_UP_INDEX[a]) if pair else totalrow
+            idx=row*10+u
+            can_split=pair and (r.split_mixed_tens or a==b) and created[root]<r.max_hands and (not split_aces or r.rsa)
+            can_surrender=r.surrender and not split and size==2
+            if can_surrender and resolve(surr[idx],shoe)=="Surrender":
+                action="R"
+            else:
+                action=resolve(play[idx],shoe)
+                if action=="Rp": action="R" if can_surrender else "P"
+                if action=="T" or (action=="P" and not can_split):
+                    action=resolve(play[totalrow*10+u],shoe)
+                if split_aces: action="P" if action=="P" and can_split else "S"
+                elif action=="P" and not can_split: action="H"
+                elif action in ("D","Ds") and (size!=2 or (split and not r.das) or (not unrestricted and not min_double<=total<=11)):
+                    action="H" if action=="D" else "S"
+                elif action in ("R","Rs") and not can_surrender:
+                    action="H" if action=="R" else "S"
+            if action=="P":
+                pending.append((b,0,root,wager,True,b==14))
+                pending.append((a,0,root,wager,True,a==14))
+                created[root]+=1; rr.main_action+=wager; rr.splits+=positive
+                did_split=True; break
+            if action=="S": break
+            if action in ("R","Rs"):
+                surrendered=True; rr.surrenders+=positive; break
+            double=action in ("D","Ds")
+            if double:
+                rr.main_action+=wager; wager*=2; rr.doubles+=positive
+            elif action!="H":
+                raise RuntimeError(f"Unresolved action {action}")
+            card=deal(); hard+=_VALUES[card]; ace=ace or card==14; size+=1
+            soft=ace and hard<=11
+            total=hard+10 if soft else hard
+            if double: break
+        if not did_split: completed.append((total,wager,root,natural_hand,surrendered))
+    if not hole: hole=deal(False)
+    dealer_hard=dv+_VALUES[hole]; dealer_ace=up==14 or hole==14
+    dealer_bj=dealer_hard==11 and dealer_ace
+    if dealer_bj:
+        expose(hole)
+        if r.dbj_original_only and r.procedure!=PROCEDURES[0]:
+            lost=set()
+            for total,wager,root,nat,surrendered in completed:
+                p=0. if nat or root in lost else -bet
+                lost.add(root); record(p,wager)
+        else:
+            for total,wager,root,nat,surrendered in completed: record(0. if nat else -wager,wager)
+    else:
+        live=any(not sur and not nat and total<=21 for total,wager,root,nat,sur in completed)
+        if live or r.reveal_unused_hole or r.procedure!=PROCEDURES[0]: expose(hole)
+        soft=dealer_ace and dealer_hard<=11
+        d=dealer_hard+10 if soft else dealer_hard
+        if live:
+            while d<17 or (d==17 and soft and r.h17):
+                card=deal(); dealer_hard+=_VALUES[card]; dealer_ace=dealer_ace or card==14
+                soft=dealer_ace and dealer_hard<=11
+                d=dealer_hard+10 if soft else dealer_hard
+        for p,wager,root,nat,sur in completed:
+            profit=(-wager/2 if sur else wager*r.blackjack_pay if nat else -wager if p>21
+                    else wager if d>21 or p>d else -wager if p<d else 0.)
+            record(profit,wager)
+    rr.insurance_profit=2*insurance if dealer_bj else -insurance
+    rr.profit+=rr.insurance_profit
+    return rr
+
+class _ShoeMoments:
+    """Bounded-memory, centered bivariate Welford moments across shoes."""
+    __slots__=("k","mean_p","mean_n","m2_p","m2_n","cov")
+    def __init__(self):
+        self.k=0; self.mean_p=self.mean_n=self.m2_p=self.m2_n=self.cov=0.
+    def add(self, p, n):
+        self.k+=1
+        dp=p-self.mean_p; dn=n-self.mean_n
+        self.mean_p+=dp/self.k; self.mean_n+=dn/self.k
+        self.m2_p+=dp*(p-self.mean_p)
+        self.m2_n+=dn*(n-self.mean_n)
+        self.cov+=dp*(n-self.mean_n)
+    def sigma(self, n, mean, single_shoe_profits):
+        if self.k>=2:
+            # Sum of squared (shoe P&L - global mean * shoe size).
+            residual=self.mean_p-mean*self.mean_n
+            ss=self.m2_p-2*mean*self.cov+mean*mean*self.m2_n+self.k*residual*residual
+            return math.sqrt(max(0., self.k/(self.k-1)*ss/n))
+        return math.sqrt(statistics.variance(single_shoe_profits)) if n>1 else 0.
+
 def run_simulation(rules:Rules,cfg:SimConfig,progress:Callable[[float],None]|None=None)->dict:
     validate(rules,cfg)
     r,c=rules,cfg
-    charts=StrategyPlan(r,c)
-    shoe=Shoe(r,c,random.Random(c.seed))
-    buckets={tc:{"rounds":0,"active_rounds":0,"initial_action":0.,"action":0.,"profit":0.} for tc in COUNTS}
-    stats={k:0 for k in ("wins","losses","pushes","finals","splits","doubles","surrenders","blackjacks")}
-    profits=[]; clusters=[]; shoe_profit=0.; shoe_size=0; main=initial=insurance=insurance_profit=0.
-    active=0; shuffles=0; void_rounds=0; early_shuffles=0; cut_shuffles=0
+    plan=_FastPlan(r,c)
+    shoe=_FastShoe(r,c,random.Random(c.seed))
+    # 21 fixed bins plus one first-shoe fallback sample (at most 416 rounds).
+    bins=[[0,0,0.,0.,0.] for _ in COUNTS]
+    moments=_ShoeMoments(); first_shoe_profits=[]
+    shoe_profit=0.; shoe_size=0; main=initial=insurance=insurance_profit=0.
+    active=shuffles=void_rounds=early_shuffles=cut_shuffles=0
+    wins=losses=pushes=finals=splits=doubles=surrenders=blackjacks=0
     sample=[]; cumulative=0.; interval=max(1,c.rounds//500)
-    for i in range(c.rounds):
-        cut_reached=r.cut_cards>0 and shoe.need_shuffle()
-        # A new round needs all initial cards, including the dealer's second card.
-        # This is an explicit safety shuffle, separately reported from normal cut-card shuffles.
-        if cut_reached or shoe.remaining()<2*r.hands_at_once+2:
-            if shoe_size: clusters.append((shoe_profit,shoe_size))
+    cut=r.cut_cards; minimum=2*r.hands_at_once+2
+    n=c.rounds; bets=tuple(c.bets[tc] for tc in COUNTS)
+    bucket=shoe.bucket; shuffle=shoe.shuffle; play=_fast_round
+    for i in range(n):
+        remaining=shoe.size-shoe.position
+        cut_reached=cut>0 and remaining<=cut
+        if cut_reached or remaining<minimum:
+            if shoe_size: moments.add(shoe_profit,shoe_size); first_shoe_profits.clear()
             shoe_size=0; shoe_profit=0.
-            shoe.shuffle(); shuffles+=1
+            shuffle(); shuffles+=1
             if cut_reached: cut_shuffles+=1
             else: early_shuffles+=1
-        tc=shoe.bucket(); wager=c.bets[tc]
-        # A zero wager deals a shadow hand; it contributes time but not wager outcomes.
+        tc=bucket(); ix=tc+10; wager=bets[ix]
         exhausted=False
         try:
-            rr=play_round(shoe,r,c,charts,wager)
+            rr=play(shoe,r,plan,wager)
         except ShoeExhausted:
-            # Model a void/refund (including insurance); do not mix new cards into
-            # an old hand. Keep the elapsed round in the EV denominator and report it.
             rr=RoundResult(); void_rounds+=1; exhausted=True
-        active+=int(wager>0 and not exhausted)
-        for k in stats: stats[k]+=getattr(rr,k)
+        played=wager>0 and not exhausted
+        active+=played
+        wins+=rr.wins; losses+=rr.losses; pushes+=rr.pushes; finals+=rr.finals
+        splits+=rr.splits; doubles+=rr.doubles; surrenders+=rr.surrenders; blackjacks+=rr.blackjacks
         initial+=rr.initial_action; main+=rr.main_action; insurance+=rr.insurance_action; insurance_profit+=rr.insurance_profit
-        profits.append(rr.profit); cumulative+=rr.profit; shoe_profit+=rr.profit; shoe_size+=1
-        b=buckets[tc]; b["rounds"]+=1; b["active_rounds"]+=int(wager>0 and not exhausted)
-        b["initial_action"]+=rr.initial_action; b["action"]+=rr.action; b["profit"]+=rr.profit
-        if exhausted and i+1<c.rounds:
-            clusters.append((shoe_profit,shoe_size)); shoe_profit=0.; shoe_size=0
-            shoe.shuffle(); shuffles+=1; early_shuffles+=1
-        if (i+1)%interval==0 or i+1==c.rounds:
+        p=rr.profit; cumulative+=p; shoe_profit+=p; shoe_size+=1
+        if moments.k==0: first_shoe_profits.append(p)
+        b=bins[ix]; b[0]+=1; b[1]+=played; b[2]+=rr.initial_action
+        b[3]+=rr.main_action+rr.insurance_action; b[4]+=p
+        if exhausted and i+1<n:
+            moments.add(shoe_profit,shoe_size); first_shoe_profits.clear()
+            shoe_profit=0.; shoe_size=0
+            shuffle(); shuffles+=1; early_shuffles+=1
+        if (i+1)%interval==0 or i+1==n:
             sample.append((i+1,cumulative))
-            if progress: progress((i+1)/c.rounds)
-    if shoe_size: clusters.append((shoe_profit,shoe_size))
-    n=c.rounds; mean=cumulative/n; rate=r.rounds_per_hour
-    sigma,k=_sigma_and_se(clusters,profits,n,mean)
+            if progress: progress((i+1)/n)
+    if shoe_size: moments.add(shoe_profit,shoe_size)
+    mean=cumulative/n; rate=r.rounds_per_hour
+    sigma=moments.sigma(n,mean,first_shoe_profits); k=moments.k
+    stats=dict(wins=wins,losses=losses,pushes=pushes,finals=finals,splits=splits,doubles=doubles,surrenders=surrenders,blackjacks=blackjacks)
+    buckets={tc:dict(zip(("rounds","active_rounds","initial_action","action","profit"),b)) for tc,b in zip(COUNTS,bins)}
     ev=mean*rate; sd_hour=sigma*math.sqrt(rate); se=sigma/math.sqrt(n)*rate
     def loss_probability(hours):
         if sd_hour==0: return float(ev<0)
@@ -741,7 +995,7 @@ if __name__ == "__main__":
         if S.rate_kind=="Initial player hands/hour" and S.rate_value<1:
             S.rate_value=1.
 
-    st.markdown('<div class="hero"><h1>Blackjack EV Simulator</h1><p>Version 3.1 &nbsp;·&nbsp; Threshold strategy &nbsp;·&nbsp; Shoe simulation</p></div>',unsafe_allow_html=True)
+    st.markdown('<div class="hero"><h1>Blackjack EV Simulator</h1><p>Version 3.2 &nbsp;·&nbsp; Threshold strategy &nbsp;·&nbsp; Shoe simulation</p></div>',unsafe_allow_html=True)
 
     with st.sidebar:
         st.header("Casino rules")
@@ -768,7 +1022,7 @@ if __name__ == "__main__":
         st.selectbox("Playing speed units",["Table rounds/hour","Initial player hands/hour"],key="rate_kind",on_change=change_rate_kind)
         st.number_input("Playing speed",min_value=1/7 if S.rate_kind=="Table rounds/hour" else 1.,max_value=2100.,step=1.,key="rate_value",
                         help="One table round includes all your initial spots; a split does not produce another table round.")
-        st.number_input("Table rounds to simulate",min_value=1,max_value=2_000_000,step=1_000,key="sim_rounds")
+        st.number_input("Table rounds to simulate",min_value=1,max_value=MAX_ROUNDS,step=1_000,key="sim_rounds")
         st.number_input("Random seed",min_value=0,max_value=2**31-1,step=1,key="sim_seed")
         if decks<=2 and S.rule_cards_remaining<4*S.rule_hands_at_once:
             st.warning("Very deep penetration for this number of spots may trigger exhaustion protection.")
@@ -1002,17 +1256,23 @@ if __name__ == "__main__":
         st.subheader("Run simulation")
         st.write(f"{cfg.rounds:,} table rounds at {r.rounds_per_hour:g} rounds/hour.")
         if cfg.rounds*r.hands_at_once>=1_000_000:
-            st.caption("This larger simulation may take several minutes on a shared cloud server.")
+            st.caption("Large runs use bounded-memory statistics. Runtime still scales with the number of rounds and spots; very large runs can take many minutes or longer, especially on shared cloud hosting.")
         if config_error: st.error(config_error)
         if st.button("Run simulation",type="primary",width="stretch",disabled=config_error is not None):
             S.pop("last_result",None)
             bar=st.progress(0.,text="Simulating shoes...")
             try:
                 # Throttle UI updates, which otherwise dominate the simulation at large sizes.
+                from time import perf_counter
+                started=perf_counter()
                 last=[-1]
                 def update(x):
                     n=int(x*100)
-                    if n!=last[0]: bar.progress(x,text=f"Simulating shoes... {n}%"); last[0]=n
+                    if n!=last[0]:
+                        elapsed=perf_counter()-started
+                        left=elapsed*(1-x)/x if x>0 else 0.
+                        bar.progress(x,text=f"Simulating shoes... {n}% · {elapsed:,.1f}s elapsed · approx. {left:,.0f}s remaining")
+                        last[0]=n
                 out=run_simulation(r,cfg,update)
                 S.last_result=out; S.last_config=config_json
             except (ValueError,RuntimeError) as exc:
