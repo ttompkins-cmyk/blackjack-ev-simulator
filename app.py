@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import pandas as pd
 import streamlit as st
-import altair as alt
 
 from blackjack_engine import (
     ACTIONS, ALL_ROWS, HARD_ROWS, SOFT_ROWS, PAIR_ROWS, UPCARDS, RANKS,
