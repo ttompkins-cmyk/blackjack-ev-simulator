@@ -1,4 +1,4 @@
-"""Blackjack EV Simulator v3.2 | Single-file deployment edition.
+"""Blackjack EV Simulator v3.3 | Single-file deployment edition.
 
 The V3 engine, BJA rules, settings and Streamlit interface are bundled here.
 No local Python-module imports are required. Run: streamlit run app.py
@@ -37,7 +37,7 @@ def bja_deviations():
     def s(hand,dealer,index,action,comparison=">=",basis="True count",otherwise="Auto"):
         return Deviation("Surrender",hand,dealer,comparison,index,action,otherwise,basis)
     # Red index + indicated action in the supplied H17 chart. 0 +/- is RC sign,
-    # not an integer true-count bucket. Nonzero indices use raw true count.
+    # not an integer true-count bucket. Nonzero indices use true count before integer-bin rounding.
     return [
         p("P10","4",6,"P"),p("P10","5",5,"P"),p("P10","6",4,"P"),
         p("S19","4",3,"Ds"),p("S19","5",1,"Ds"),
@@ -143,6 +143,18 @@ ACTIONS = ["H","S","D","Ds","P","R","Rs","Rp","T"]
 DOUBLE_RULES = ["Any First Two Cards","9-11 Only","10-11 Only"]
 PROCEDURES = ["American peek","American no peek","European no hole card"]
 ROUNDING = ["Truncate toward zero","Floor","Nearest integer"]
+DECK_ROUNDING = ("Exact (individual cards)", "Nearest full deck", "Nearest half deck", "Nearest quarter deck")
+# Integer card increments avoid floating-point ambiguity at rounding boundaries.
+DECK_STEPS = dict(zip(DECK_ROUNDING, (1, 52, 26, 13)))
+
+def deck_denominator_cards(remaining: int, mode: str=DECK_ROUNDING[0]) -> int:
+    """Nearest selected deck increment, with midpoint ties rounded upward.
+    Do not allow zero: the minimum estimate is one selected increment.
+    Exact mode retains the historical one-card safety floor.
+    """
+    step=DECK_STEPS[mode]
+    return max(step, ((remaining+step//2)//step)*step)
+
 RANK_VALUE = {**{str(i):i for i in range(2,11)}, "J":10,"Q":10,"K":10,"A":11}
 Chart = dict[str,dict[str,str]]
 
@@ -214,6 +226,7 @@ class SimConfig:
     insurance_mode: str="Legacy buckets"
     insurance_threshold: float=3.
     insurance_basis: str="True count"
+    deck_rounding: str=DECK_ROUNDING[0]
 
 
 def validate(r: Rules, c: SimConfig) -> None:
@@ -230,6 +243,7 @@ def validate(r: Rules, c: SimConfig) -> None:
     if set(c.bets)!=set(COUNTS) or any(not math.isfinite(x) or x<0 or x>1_000_000 for x in c.bets.values()): raise ValueError("Each count needs a finite non-negative dollar bet (maximum $1,000,000).")
     if set(c.count_tags)!=set(RANKS) or any(not math.isfinite(x) or abs(x)>100 for x in c.count_tags.values()): raise ValueError("Provide a finite tag (-100 to 100) for every rank.")
     if not math.isfinite(c.initial_count) or c.count_mode not in ("True count","Running count") or c.rounding not in ROUNDING or c.divisor not in ("Unseen cards","Physical shoe"): raise ValueError("Invalid counting configuration.")
+    if c.deck_rounding not in DECK_ROUNDING: raise ValueError("Invalid deck-estimation convention.")
     if not c.insurance.issubset(COUNTS): raise ValueError("Invalid insurance count.")
     if c.baseline not in BASELINES or c.insurance_mode not in ("Never","Threshold","Legacy buckets") or c.insurance_basis not in BASES or not math.isfinite(c.insurance_threshold): raise ValueError("Invalid strategy preset or insurance threshold.")
     if len(c.deviations)>1000: raise ValueError("At most 1,000 threshold rules are supported.")
@@ -412,7 +426,7 @@ class Shoe:
         self.hidden-=1; self.running_count+=self.cfg.count_tags[c]
     def true_count(self):
         remaining=self.remaining()+(self.hidden if self.cfg.divisor=="Unseen cards" else 0)
-        return self.running_count*52/max(1,remaining)
+        return self.running_count*52/deck_denominator_cards(remaining,self.cfg.deck_rounding)
     def bucket(self):
         x=self.true_count() if self.cfg.count_mode=="True count" else self.running_count
         return true_count_bucket(x,self.cfg.rounding)
@@ -586,7 +600,7 @@ MAX_ROUNDS = 100_000_000
 
 class _FastShoe:
     __slots__ = ("rng", "template", "cards", "size", "position", "running_count",
-                 "hidden", "tags", "initial", "unseen", "true_mode", "rounding")
+                 "hidden", "tags", "initial", "unseen", "true_mode", "rounding", "denominators")
     def __init__(self, r, c, rng):
         self.rng = rng
         self.template = list(range(2, 15)) * (4*r.decks)
@@ -596,6 +610,8 @@ class _FastShoe:
         self.unseen = c.divisor == "Unseen cards"
         self.true_mode = c.count_mode == "True count"
         self.rounding = ROUNDING.index(c.rounding)
+        # One lookup per true-count calculation; a shoe has at most 416 cards.
+        self.denominators=tuple(deck_denominator_cards(n,c.deck_rounding) for n in range(self.size+1))
         self.shuffle()
     def shuffle(self):
         self.cards = self.template.copy()
@@ -621,7 +637,7 @@ class _FastShoe:
         self.running_count += self.tags[card]
     def true_count(self):
         n = self.size-self.position+(self.hidden if self.unseen else 0)
-        return self.running_count*52/max(1,n)
+        return self.running_count*52/self.denominators[n]
     def bucket(self, true=None):
         x = (self.true_count() if true is None else true) if self.true_mode else self.running_count
         # Clamp before conversion to keep arbitrarily high counts in the tail bins.
@@ -893,7 +909,7 @@ def run_simulation(rules:Rules,cfg:SimConfig,progress:Callable[[float],None]|Non
 from dataclasses import asdict
 import json
 
-VERSION=3
+VERSION=4
 def dump_settings(r:Rules,c:SimConfig)->str:
     data=asdict(c); data["insurance"]=sorted(c.insurance)
     rules=asdict(r); rules["cards_remaining"]=r.cut_cards
@@ -903,7 +919,7 @@ def load_settings(raw:bytes|str)->tuple[Rules,SimConfig]:
     if len(raw)>2_000_000: raise ValueError("Settings file exceeds 2 MB.")
     try:
         z=json.loads(raw,parse_constant=lambda x: (_ for _ in ()).throw(ValueError("Non-finite number.")))
-        if z["version"] not in (2,VERSION): raise ValueError("Unsupported settings version.")
+        if z["version"] not in (2,3,VERSION): raise ValueError("Unsupported settings version.")
         r=Rules(**z["rules"]); data=z["simulation"]
         data["bets"]={int(k):float(v) for k,v in data["bets"].items()}
         data["strategy"]={int(k):v for k,v in data["strategy"].items()}
@@ -972,6 +988,7 @@ if __name__ == "__main__":
         S.rate_kind="Table rounds/hour"; S.rate_value=float(r.rounds_per_hour)
         S.sim_rounds=c.rounds; S.sim_seed=c.seed
         S.count_mode=c.count_mode; S.rounding=c.rounding; S.divisor=c.divisor; S.initial_count=float(c.initial_count)
+        S.deck_rounding=c.deck_rounding
         S.bet_values=deepcopy(c.bets); S.insurance_values=set(c.insurance)
         S.bet_inputs=bet_breakpoints(c.bets,COUNTS); S.bet_points=deepcopy(S.bet_inputs)
         S.insurance_mode=c.insurance_mode; S.insurance_threshold=float(c.insurance_threshold); S.insurance_basis=c.insurance_basis
@@ -983,6 +1000,7 @@ if __name__ == "__main__":
         S.ready_v3=True
 
     if not S.get("ready_v3"): initialize()
+    if "deck_rounding" not in S: S.deck_rounding=DECK_ROUNDING[0]
     if "pending_settings" in S:
         r,c=S.pop("pending_settings"); initialize(r,c); S.pop("last_result",None)
         S.notice="Settings loaded."
@@ -995,7 +1013,7 @@ if __name__ == "__main__":
         if S.rate_kind=="Initial player hands/hour" and S.rate_value<1:
             S.rate_value=1.
 
-    st.markdown('<div class="hero"><h1>Blackjack EV Simulator</h1><p>Version 3.2 &nbsp;·&nbsp; Threshold strategy &nbsp;·&nbsp; Shoe simulation</p></div>',unsafe_allow_html=True)
+    st.markdown('<div class="hero"><h1>Blackjack EV Simulator</h1><p>Version 3.3 &nbsp;·&nbsp; Threshold strategy &nbsp;·&nbsp; Shoe simulation</p></div>',unsafe_allow_html=True)
 
     with st.sidebar:
         st.header("Casino rules")
@@ -1050,6 +1068,7 @@ if __name__ == "__main__":
         return SimConfig(rounds=int(S.sim_rounds),bets=deepcopy(S.bet_values),count_tags=deepcopy(S.tags),
             strategy=deepcopy(S.overrides),seed=int(S.sim_seed),initial_count=float(S.initial_count),
             count_mode=S.count_mode,rounding=S.rounding,divisor=S.divisor,insurance=set(S.legacy_insurance),
+            deck_rounding=S.deck_rounding,
             baseline=S.baseline,deviations=deepcopy(S.deviations),insurance_mode=S.insurance_mode,
             insurance_threshold=float(S.insurance_threshold),insurance_basis=S.insurance_basis)
 
@@ -1102,6 +1121,11 @@ if __name__ == "__main__":
         st.selectbox("Integer count convention",ROUNDING,key="rounding")
         st.selectbox("True-count denominator",["Unseen cards","Physical shoe"],key="divisor",
                      help="Unseen cards includes hidden/dealt-but-unrevealed cards; physical shoe uses only undealt cards.")
+        st.selectbox("Deck estimation (round remaining decks)",DECK_ROUNDING,key="deck_rounding",
+                     help="Estimate remaining decks before dividing running count by decks remaining. Rounds to the nearest selected increment; halfway ties round up. The minimum estimate is one increment, so the denominator is never zero.")
+        estimated=deck_denominator_cards(88,S.deck_rounding)
+        st.caption(f"Example: 88 cards remaining ≈ 1.69 decks. Your estimate: {estimated/52:.3g} decks; running count +6 gives true count {6*52/estimated:+.2f}. The integer count convention is applied afterward.")
+        st.caption("Deck estimation affects all true-count-based bets, insurance and deviations. Decisions based only on running count are unchanged.")
         net=4*sum(S.tags.values())
         st.caption(f"Net tag sum across one full deck: {net:+g}. A nonzero sum indicates an unbalanced count. Count bins outside ±10 use the nearest endpoint.")
 
@@ -1199,7 +1223,7 @@ if __name__ == "__main__":
             b.button("Enable all",on_click=toggle_deviations,args=(True,),width="stretch")
             c.button("Disable all",on_click=toggle_deviations,args=(False,),width="stretch")
             st.caption("Edit an index once; it applies to the entire matching count range. Add a row for any hand and dealer card. Later matching rows take precedence. 'Keep default' leaves the current action unchanged.")
-            st.caption("BJA 0+ and 0− use strict positive/negative running count. Other indexes use unrounded true count. Choose Integer bucket and == for a single-count exception.")
+            st.caption("BJA 0+ and 0− use strict positive/negative running count. Other indexes use the true count calculated using your selected deck estimate, before integer-bin rounding. Choose Integer bucket and == for a single-count exception.")
             play_rules,surrender_rules=st.tabs(["Playing decisions","Late surrender"])
             err=[]
             with play_rules:
@@ -1227,7 +1251,7 @@ if __name__ == "__main__":
             tc_bin=true_count_bucket(true if cc.count_mode=="True count" else rc,cc.rounding)
             st.caption(f"True count {true:+g} · running count {rc:+g} · integer lookup bin {tc_bin:+d}  |  First two cards show legal surrender before playing actions.")
             st.markdown("<div class='legend-wrap'>"+"".join(f'<span class="legend-item" style="background:{PALETTE[a][0]};color:{PALETTE[a][1]}">{a} · {escape(ACTION_LABEL[a])}</span>' for a in ("H","S","D","Ds","P","R"))+"</div>",unsafe_allow_html=True)
-            st.caption("Preview uses the same value for true and running count unless you specify a separate running count. LS marks a surrender threshold.")
+            st.caption("Enter the calculated true count directly (after deck estimation, before integer rounding). Preview uses the same value for true and running count unless you specify a separate running count. LS marks a surrender threshold.")
             show_indices=st.checkbox("Show threshold indices in the matrix",value=True,key="preview_indices")
             chart=preview_chart(r,cc,true,rc,initial)
             lft,rgt=st.columns(2,gap="medium")
@@ -1331,7 +1355,7 @@ if __name__ == "__main__":
 
     with settings_tab:
         st.subheader("Save and restore your configuration")
-        st.caption("Download a settings file to retain your wager breakpoints, insurance threshold, count tags and deviations. Version 2 files can also be imported.")
+        st.caption("Download a settings file to retain your wager breakpoints, insurance threshold, count tags and deviations. Older version 2 and 3 files can also be imported; they default to exact deck estimation.")
         if config_json:
             st.download_button("Download settings JSON",config_json,"blackjack_settings.json","application/json")
         uploaded=st.file_uploader("Upload saved settings JSON",type=["json"])
