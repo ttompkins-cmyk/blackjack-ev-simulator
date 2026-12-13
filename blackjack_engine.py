@@ -7,6 +7,7 @@ from typing import Callable
 import math
 import random
 import statistics
+from strategy_rules import (Deviation, bja_deviations, bja_play_chart, bja_surrender, choose_threshold, count_value, BASELINES, BASES, COMPARISONS, PLAY_ACTIONS, SURRENDER_ACTIONS)
 
 RANKS = ["2","3","4","5","6","7","8","9","10","J","Q","K","A"]
 UPCARDS = ["2","3","4","5","6","7","8","9","10","A"]
@@ -85,6 +86,12 @@ class SimConfig:
     rounding: str=ROUNDING[0]
     divisor: str="Unseen cards"
     insurance: set[int]=field(default_factory=set)
+    baseline: str=BASELINES[0]
+    deviations: list[Deviation]=field(default_factory=list)
+    insurance_mode: str="Legacy buckets"
+    insurance_threshold: float=3.
+    insurance_basis: str="True count"
+
 
 def validate(r: Rules, c: SimConfig) -> None:
     for flag in ("h17","das","rsa","dbj_original_only","surrender","reveal_unused_hole","split_mixed_tens"):
@@ -101,6 +108,14 @@ def validate(r: Rules, c: SimConfig) -> None:
     if set(c.count_tags)!=set(RANKS) or any(not math.isfinite(x) or abs(x)>100 for x in c.count_tags.values()): raise ValueError("Provide a finite tag (-100 to 100) for every rank.")
     if not math.isfinite(c.initial_count) or c.count_mode not in ("True count","Running count") or c.rounding not in ROUNDING or c.divisor not in ("Unseen cards","Physical shoe"): raise ValueError("Invalid counting configuration.")
     if not c.insurance.issubset(COUNTS): raise ValueError("Invalid insurance count.")
+    if c.baseline not in BASELINES or c.insurance_mode not in ("Never","Threshold","Legacy buckets") or c.insurance_basis not in BASES or not math.isfinite(c.insurance_threshold): raise ValueError("Invalid strategy preset or insurance threshold.")
+    if len(c.deviations)>1000: raise ValueError("At most 1,000 threshold rules are supported.")
+    for d in c.deviations:
+        if (d.section not in ("Play","Surrender") or d.hand not in ALL_ROWS or d.dealer not in UPCARDS or d.comparison not in COMPARISONS or d.basis not in BASES or not math.isfinite(d.index) or type(d.enabled) is not bool):
+            raise ValueError("Invalid deviation rule.")
+        legal=PLAY_ACTIONS if d.section=="Play" else SURRENDER_ACTIONS
+        if d.action not in (*legal,"Auto") or d.otherwise not in (*legal,"Auto"): raise ValueError("Invalid deviation action.")
+        if d.section=="Play" and d.hand not in PAIR_ROWS and (d.action in ("P","T") or d.otherwise in ("P","T")): raise ValueError("Split / total fallback requires a pair row.")
     for tc,chart in c.strategy.items():
         if tc not in COUNTS: raise ValueError("Invalid strategy count.")
         for row, cols in chart.items():
@@ -170,6 +185,84 @@ def effective_chart(r: Rules, c:SimConfig, tc:int)->Chart:
     b=baseline_for(r)
     for row,cols in c.strategy.get(tc,{}).items(): b[row].update(cols)
     return b
+
+def take_insurance(c:SimConfig,true:float,rc:float,bucket:int)->bool:
+    if c.insurance_mode=="Never": return False
+    if c.insurance_mode=="Legacy buckets": return bucket in c.insurance
+    return count_value(c.insurance_basis,true,rc,bucket,c.count_mode)>=c.insurance_threshold
+
+class StrategyPlan:
+    """Compiled lookup by hand/upcard. No per-decision chart copies."""
+    def __init__(self,r:Rules,c:SimConfig):
+        self.r=r; self.c=c
+        self.base=bja_play_chart(r) if c.baseline==BASELINES[0] else baseline_for(r)
+        self.index={}
+        for d in c.deviations:
+            if d.enabled: self.index.setdefault((d.section,d.hand,d.dealer),[]).append(d)
+    def _apply(self,section,row,up,default,true,rc,bucket):
+        for d in self.index.get((section,row,up),()):
+            a=choose_threshold(d,true,rc,bucket,self.c.count_mode)
+            if a!="Auto": default=a
+        return default
+    def playing(self,row,up,true,rc,bucket):
+        a=self._apply("Play",row,up,self.base[row][up],true,rc,bucket)
+        return self.c.strategy.get(bucket,{}).get(row,{}).get(up,a)
+    def surrender(self,row,total_row,up,true,rc,bucket):
+        # Pairs of 8s have their own surrender decision; never blindly apply hard-16 LS.
+        if self.c.baseline==BASELINES[0]:
+            original=row if row=="P8" else total_row
+            a="Surrender" if bja_surrender(self.r,original,up) else "Play"
+        else:
+            a="Play" # legacy combined action handles its own fallback.
+        if row!="P8":
+            a=self._apply("Surrender",total_row,up,a,true,rc,bucket)
+        if row!=total_row:
+            a=self._apply("Surrender",row,up,a,true,rc,bucket)
+        return a=="Surrender"
+    def decision(self,hand,up,true,rc,bucket,can_split):
+        r=self.r
+        row=row_for_hand(hand.cards)
+        total_row=row_for_hand(hand.cards,can_split=False)
+        can_surrender=r.surrender and not hand.from_split and len(hand.cards)==2
+        if can_surrender and self.surrender(row,total_row,up,true,rc,bucket): return "R"
+        a=self.playing(row,up,true,rc,bucket)
+        if a=="Rp": a="R" if can_surrender else "P"
+        if a=="T" or (a=="P" and not can_split): a=self.playing(total_row,up,true,rc,bucket)
+        if hand.split_aces: return "P" if a=="P" and can_split else "S"
+        if a=="P": return "P" if can_split else "H"
+        if a in ("D","Ds") and not allowed_double(hand.cards,r,hand.from_split): return "H" if a=="D" else "S"
+        if a in ("R","Rs") and not can_surrender: return "H" if a=="R" else "S"
+        return a
+
+def preview_chart(r:Rules,c:SimConfig,true:float,rc:float,initial:bool=True)->Chart:
+    """Show legal actions for hypothetical totals, including initial-hand LS."""
+    plan=StrategyPlan(r,c)
+    bucket=true_count_bucket(true if c.count_mode=="True count" else rc,c.rounding)
+    out={}
+    for row in ALL_ROWS:
+        if row[0]=="P":
+            p=row[1:]; cards=[p,p]; totalrow=row_for_hand(cards,False)
+        else:
+            n=int(row[1:]); totalrow=row
+            # Representative hands aren't needed for legal total-based fallback.
+            cards=None
+        cols={}
+        for up in UPCARDS:
+            if initial and r.surrender and plan.surrender(row,totalrow,up,true,rc,bucket):
+                a="R"
+            else:
+                a=plan.playing(row,up,true,rc,bucket)
+                if a=="Rp": a="R" if initial and r.surrender else "P"
+                if a=="T" or (a=="P" and (not initial or row[0]!="P")):
+                    a=plan.playing(totalrow,up,true,rc,bucket)
+                if a in ("D","Ds"):
+                    n=hand_total(cards)[0] if cards else int(row[1:])
+                    legal=initial and (r.double_rule==DOUBLE_RULES[0] or (9<=n<=11 if r.double_rule==DOUBLE_RULES[1] else 10<=n<=11))
+                    if not legal: a="H" if a=="D" else "S"
+                if a in ("R","Rs") and not (initial and r.surrender): a="H" if a=="R" else "S"
+            cols[up]=a
+        out[row]=cols
+    return out
 
 class ShoeExhausted(RuntimeError): pass
 
@@ -268,7 +361,7 @@ def play_round(shoe:Shoe,r:Rules,c:SimConfig,charts:dict[int,Chart],bet:float,tr
     hands=[Hand([first[i],shoe.deal()],bet,i) for i in range(n)]
     hole=shoe.deal(False) if r.procedure!=PROCEDURES[2] else None
     key=pair_code(up)
-    insurance=(bet*n/2 if up=="A" and shoe.bucket() in c.insurance else 0.)
+    insurance=(bet*n/2 if up=="A" and take_insurance(c,shoe.true_count(),shoe.running_count,shoe.bucket()) else 0.)
     result.insurance_action=insurance
     dealer_bj=hole is not None and natural([up,hole])
     def record(p,w):
@@ -296,7 +389,7 @@ def play_round(shoe:Shoe,r:Rules,c:SimConfig,charts:dict[int,Chart],bet:float,tr
             same_rank=not pair or h.cards[0]==h.cards[1]
             can_split=pair and (r.split_mixed_tens or same_rank) and created[h.root]<r.max_hands and (not h.split_aces or r.rsa)
             tc=shoe.bucket()
-            a=choose_action(h,key,r,charts[tc],can_split)
+            a=charts.decision(h,key,shoe.true_count(),shoe.running_count,tc,can_split) if isinstance(charts,StrategyPlan) else choose_action(h,key,r,charts[tc],can_split)
             if trace:
                 k=(tc,row_for_hand(h.cards),key,a)
                 result.decision_counts[k]=result.decision_counts.get(k,0)+1
@@ -357,7 +450,7 @@ def _sigma_and_se(clusters,profits,n,mean):
 def run_simulation(rules:Rules,cfg:SimConfig,progress:Callable[[float],None]|None=None)->dict:
     validate(rules,cfg)
     r,c=rules,cfg
-    charts={tc:effective_chart(r,c,tc) for tc in COUNTS}
+    charts=StrategyPlan(r,c)
     shoe=Shoe(r,c,random.Random(c.seed))
     buckets={tc:{"rounds":0,"active_rounds":0,"initial_action":0.,"action":0.,"profit":0.} for tc in COUNTS}
     stats={k:0 for k in ("wins","losses","pushes","finals","splits","doubles","surrenders","blackjacks")}

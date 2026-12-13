@@ -1,67 +1,82 @@
-# Blackjack EV Simulator
+# Blackjack EV Simulator v3
 
-A browser-based Streamlit Monte Carlo simulator for blackjack rules, card counting, betting spreads, and fully editable true-count-dependent playing decisions.
+Finite-shoe blackjack Monte Carlo research simulator with threshold-based wager and decision editing, live color-coded play charts, and portable settings.
 
-## Included settings
+## Update your existing GitHub / Streamlit Cloud application
 
-- American hole-card rules with dealer peek
-- Single, double, 4, 6, or 8 decks
-- H17 / S17
-- Double after split (DAS)
-- Double restrictions: any first two cards, 9–11 only, or 10–11 only
-- Maximum of 2, 3, or 4 hands from each original hand
-- Resplit aces (RSA)
-- Original-bet-only (DBJ/OBO) setting retained in the rules interface
-- Late surrender
-- Blackjack payout (3:2 or 6:5)
-- The number of cards remaining when the cut card triggers a shuffle
-- Number of simultaneous player spots and table rounds per hour
-- Editable rank-by-rank count tags (Hi-Lo preloaded)
-- Bet multipliers for each integer true count from -10 to +10
-- Separate complete hard-total, soft-total, and pair charts for each true-count bucket from -10 to +10
-- EV/hour, EV/round, total action, return on action, sample confidence interval, risk estimates, and profit by true count
+1. Extract this ZIP. Open the `blackjack_ev_simulator` folder inside it.
+2. In your existing GitHub repository, choose **Add file → Upload files** and upload the contents of the folder (not the zip or enclosing folder), replacing the existing files.
+3. Required files at repository root: `app.py`, `blackjack_engine.py`, `strategy_rules.py` (**new**), `settings.py`, `requirements.txt`. Upload `.streamlit/config.toml` too if possible for the full light theme; the app also provides its own color styling. The README, validation report, and tests are optional for deployment.
+4. Commit to the branch Streamlit uses (usually `main`). Keep the same application.
+5. Reopen the existing Streamlit URL; it should automatically redeploy. If needed, choose **Manage app → Reboot app**. The header will say Version 3. A fresh Python runtime is not required.
 
-## Run locally
+The compatible dependencies from v2 remain pinned, including Streamlit 1.68.0 and Altair 6.4.0. Start a local instance with Python 3.12 or 3.14:
 
-1. Install Python 3.10 or newer.
-2. Open a terminal in this folder.
-3. Install packages:
+```bash
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
+```
 
-   ```bash
-   pip install -r requirements.txt
-   ```
+## User interface
 
-4. Start the app:
+### Betting and insurance
 
-   ```bash
-   streamlit run app.py
-   ```
+Wagers are now expressed as **minimum-count breakpoints**. The mandatory first row covers count -10 and below. Additional rows set the wager at the given integer count and all higher count bins until another breakpoint. Example: -10 → $10, +1 → $20, +3 → $40. The underlying 21-bin schedule is generated automatically and clamped at the endpoints. The count chart shows the result. The default remains a flat $10 (not a betting recommendation).
 
-5. Open the local URL printed by Streamlit.
+The insurance selector defaults to taking insurance when the unrounded true count is **at least +3**. Change the numeric threshold, use a different count basis, or select Never. Individual bins are available only as an alternative / legacy-import mode. Insurance is decided after the visible opening cards and before a dealer peek. Insurance pays 2:1 and is separate from main wager accounting.
 
-## Deploy to Streamlit Community Cloud (browser access)
+### Counting
 
-You only need your GitHub account and a Streamlit Community Cloud sign-in using that GitHub account.
+Hi-Lo is preloaded. Rank values may be fractional; initial count, lookup mode, true-count denominator and integer conversion are customizable. Betting and integer-bucket exceptions use the selected conversion. Threshold rules can use raw true count, raw running count, whichever raw mode is selected, or the integer bin.
 
-1. Sign in to GitHub and create a new repository. A name such as `blackjack-ev-simulator` works. Public is the simplest option for the free Streamlit deployment path.
-2. Open the new repository and choose **Add file → Upload files**.
-3. Upload these four files from this project: `app.py`, `blackjack_engine.py`, `requirements.txt`, and `README.md`.
-4. Commit the upload to the repository's `main` branch.
-5. Open [Streamlit Community Cloud](https://share.streamlit.io/) and sign in with GitHub.
-6. Choose **Create app** (or **New app**), select your `blackjack-ev-simulator` repository, the `main` branch, and `app.py` as the main file path.
-7. Click **Deploy**. Streamlit installs the listed packages and gives you a browser URL for the simulator.
-8. Save that URL. You can reopen the simulator from any browser; changes to the code in GitHub are redeployed automatically.
+### Strategy and deviations
 
-## Model definitions and limitations
+- Default: Blackjack Apprenticeship's public 2024 H17/S17 basic-strategy charts, selected by dealer rule, with DAS and legal action enforcement. For no-peek/all-bets-lost, the baseline adjusts playing actions using BJA's ENHC playing chart; it still models *late* surrender rather than the different early-surrender rule in that chart.
+- **Live decision matrix:** change preview true count and optionally running count. Colors and action codes update immediately. Displayed action is the legal initial-hand decision, including surrender first; switch to After a hit to see unavailable doubles and surrender fall back. Threshold indices can be shown or hidden. By default the preview running count equals the entered true count to illustrate sign; specify the actual running count when using nonzero RC thresholds.
+- **Edit thresholds:** all 26 red-index deviations from the supplied H17 chart are preloaded and enabled. Editable numeric indices, comparison operators, enabled status, count bases, then/otherwise actions, and dynamic rows permit arbitrary hand/upcard decisions. Disable all for basic strategy only (select Never for insurance too), or restore the supplied preset. A new rule with Integer bucket and == is a one-bin exception. Later applicable rules win; Keep default leaves the existing action unchanged. Surrender has a separate editor, is checked before ordinary playing decisions, and only applies to legal first two cards.
+- Positive and negative nonzero BJA indices compare inclusive unrounded true count. BJA's **0+** is running count strictly greater than zero, and **0−** is running count strictly less than zero; they are not rounded TC zero. The uploaded chart is H17. Review indices for S17 and no-peek games.
+- The newer BJA H17 basic-strategy chart specifically surrenders 8,8 against Ace if allowed. This is a baseline rule, not an extra deviation from the uploaded image. It is not applied to split hands.
+- Version 2 settings JSON can be imported. The original per-bin wagers become breakpoints, original strategy overrides take priority over matching playing thresholds, the legacy baseline is retained, and legacy insurance bins are preserved. Switch to the BJA baseline/preset and remove the old explicit cell overrides if you want the new defaults.
 
-- The wager is selected from the true count before the first card of a round is dealt.
-- Player decisions use the current true count at each decision point, so hits and split cards can change the count used for later decisions in the same round.
-- Hi-Lo default: 2–6 = +1; 7–9 = 0; 10/J/Q/K/A = -1.
-- True count is divided by estimated decks remaining, truncated toward zero, and clamped to the -10 through +10 chart range.
-- The initial basic-strategy chart is a conventional common shoe-game baseline. Exact optimal basic strategy can vary by deck count and table rules. The full chart is editable so you can enter the exact chart you want to test.
-- A zero betting multiplier still deals and plays a zero-wager hand as a shoe-consumption proxy. It is not a fully modeled wonging-out/table-population simulation.
-- In American hole-card games with a dealer peek before player decisions, a dealer blackjack is resolved before the player can double or split. Consequently the DBJ/OBO toggle has no practical effect in this specific game flow. It is retained as a requested setting for future no-peek variants.
-- The dealer hole card is counted only when exposed. If every player hand busts or surrenders, the dealer does not need to expose the hole card or draw.
-- Insurance, side bets, team play, back-counting with a configurable number of other players, and exact casino-specific dealing procedures are not modeled.
-- Risk-of-loss figures use a normal approximation to simulated round variance. They are estimates, not guarantees; shoe-level dependence and non-normal tails are not fully captured.
-- This is an educational/research simulation, not a certified casino-grade engine. Validate important settings and results against a trusted independent blackjack calculator before relying on them.
+Public BJA strategy reference: https://www.blackjackapprenticeship.com/blackjack-strategy-charts/
+H17: https://www.blackjackapprenticeship.com/wp-content/uploads/2024/09/H17-Basic-Strategy.pdf
+S17: https://www.blackjackapprenticeship.com/wp-content/uploads/2024/09/S17-Basic-Strategy.pdf
+Zero-sign notation: https://www.blackjackapprenticeship.com/wp-content/uploads/2019/07/BJA_S17.pdf
+
+### Action legend
+
+| Code | Description |
+|---|---|
+| H | Hit |
+| S | Stand |
+| D | Double if legal, otherwise hit |
+| Ds | Double if legal, otherwise stand |
+| P | Split if legal, otherwise use hard/soft total |
+| R | Surrender when allowed |
+| T | Use total chart (pair) |
+| Play (surrender editor) | Decline surrender and use the playing chart |
+| Keep default | Do not change existing action for this branch |
+
+Legacy imports may also contain R/Rs/Rp with hit/stand/split fallbacks.
+
+### Simulation and results
+
+American hole-card with peek is the default. All v2 table rules, speed modes, 1–2–4–6–8 decks, counts, split limits and optional dealer procedures are retained. Use the number of simulated table rounds and either table rounds/hour or initial hands/hour; the latter is divided by your simultaneous spots. Splits do not add table rounds.
+
+EV/hour = net P&L / simulated table rounds × table rounds/hour. Return on total action includes split, double and insurance wagers. The color-coded count chart separates gains and losses. Confidence intervals use shuffled-shoe clustered variance; normal loss probabilities are approximations, not bankroll risk of ruin. Settings JSON and count results CSV can be downloaded.
+
+### Exhaustion policy
+
+Normal cut-card shuffles occur between rounds. An insufficient initial deal causes a separately logged safety shuffle. If the shoe runs out during a round, all wagers including insurance are refunded, the round consumes time but contributes no action or P&L, and the next round starts with a fresh shoe. Frequent voids are flagged; choose more remaining cards or fewer spots for a more realistic cut-card game.
+
+## Limitations
+
+The public BJA charts are practical total-dependent policies for common games, not exact composition-dependent optimizers for every deck/rule combination. The uploaded deviations are calibrated for H17 Hi-Lo; they should be reviewed for other conditions and altered counting systems. The simulator models only your selected spots. Zero wagers are shadow hands, not a casino's complete back-counting/table-occupancy model. Other players, bankroll constraints, burn cards and side bets other than insurance are not modeled. In no-peek original-bet-only mode, all supplemental main wagers (even on busted or doubled hands) are refunded on dealer blackjack; other local OBO variants are not implemented. No profit is guaranteed.
+
+## Validation
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+These tests check all supplied deviation indexes and boundary conditions, engine/preview consistency, threshold editing and settings migration, insurance, wager breakpoints, legal action fallbacks, shoe exhaustion, and the prior settlement/accounting scenarios. See VALIDATION.md.
