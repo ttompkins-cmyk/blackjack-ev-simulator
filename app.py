@@ -1,294 +1,279 @@
+"""Streamlit browser UI for the Blackjack EV Simulator, v2."""
 from __future__ import annotations
-
-import copy
+from copy import deepcopy
+from dataclasses import asdict
+import math
 import pandas as pd
 import streamlit as st
 
 from blackjack_engine import (
-    ACTIONS, ALL_ROWS, HARD_ROWS, SOFT_ROWS, PAIR_ROWS, UPCARDS, RANKS,
-    Rules, SimConfig, basic_strategy_table, default_count_tags, run_simulation,
+    RANKS, UPCARDS, COUNTS, HARD_ROWS, SOFT_ROWS, PAIR_ROWS, ALL_ROWS,
+    ACTIONS, DOUBLE_RULES, PROCEDURES, ROUNDING, Rules, SimConfig,
+    baseline_for, default_count_tags, effective_chart, run_simulation, validate,
 )
+from settings import dump_settings, load_settings
 
-st.set_page_config(page_title="Blackjack EV Simulator", page_icon="🂡", layout="wide")
-st.title("Blackjack Expected Value Simulator")
-st.caption("Monte Carlo blackjack simulator · American hole-card rules · Hi-Lo default")
+st.set_page_config(page_title="Blackjack EV Simulator",page_icon="♠",layout="wide")
+S=st.session_state
 
-# --------------------------- Sidebar: casino/rate settings --------------------
+def initialize(r=None,c=None):
+    r=r or Rules(); c=c or SimConfig()
+    for k,v in asdict(r).items(): S["rule_"+k]=v
+    S.rule_cards_remaining=r.cut_cards
+    S.rate_kind="Table rounds/hour"; S.rate_value=float(r.rounds_per_hour)
+    S.sim_rounds=c.rounds; S.sim_seed=c.seed
+    S.count_mode=c.count_mode; S.rounding=c.rounding; S.divisor=c.divisor; S.initial_count=float(c.initial_count)
+    S.bet_values=deepcopy(c.bets); S.insurance_values=set(c.insurance)
+    S.tags=deepcopy(c.count_tags); S.overrides=deepcopy(c.strategy)
+    S.bet_inputs=deepcopy(c.bets); S.insurance_inputs=set(c.insurance); S.tag_inputs=deepcopy(c.count_tags)
+    S.bet_version=S.get("bet_version",0)+1; S.tag_version=S.get("tag_version",0)+1
+    S.chart_version=S.get("chart_version",0)+1; S.chart_signature=None
+    S.ready=True
+
+if not S.get("ready"): initialize()
+if "pending_settings" in S:
+    r,c=S.pop("pending_settings"); initialize(r,c); S.pop("last_result",None)
+    S.notice="Settings loaded."
+if S.get("notice"): st.success(S.pop("notice"))
+
+def reset_cut():
+    S.rule_cards_remaining=S.rule_decks*13
+
+def change_rate_kind():
+    if S.rate_kind=="Initial player hands/hour" and S.rate_value<1:
+        S.rate_value=1.
+
+st.title("Blackjack EV Simulator")
+st.caption("Shoe-based Monte Carlo · Custom counting and strategy · Version 2")
+
 with st.sidebar:
-    st.header("Simulation")
-    rounds = st.select_slider(
-        "Rounds to simulate",
-        options=[1_000, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000],
-        value=10_000,
-        format_func=lambda x: f"{x:,}",
-    )
-    seed = st.number_input("Random seed", min_value=0, max_value=2_147_483_647, value=12345, step=1)
-    unit_bet = st.number_input("Base betting unit ($)", min_value=0.01, value=10.0, step=1.0)
-    rounds_per_hour = st.number_input(
-        "Table rounds per hour", min_value=1, max_value=300, value=100,
-        help="One round is one deal to all of your selected spots. Splits create extra hands within that round.",
-    )
-    hands_at_once = st.number_input("Your hands played simultaneously", min_value=1, max_value=7, value=1)
-
-    st.divider()
     st.header("Casino rules")
-    decks_label = st.selectbox("Decks", ["Single Deck", "Double Deck", "4 Decks", "6 Decks", "8 Decks"], index=3)
-    decks = {"Single Deck": 1, "Double Deck": 2, "4 Decks": 4, "6 Decks": 6, "8 Decks": 8}[decks_label]
-    h17 = st.selectbox("Dealer on soft 17", ["Hits (H17)", "Stands (S17)"], index=0) == "Hits (H17)"
-    das = st.selectbox("Double after split (DAS)", ["Yes", "No"], index=0) == "Yes"
-    double_rule = st.selectbox("When can you double?", ["Any First Two Cards", "9-11 Only", "10-11 Only"], index=0)
-    max_hands = st.selectbox("Maximum hands from one original hand", [2, 3, 4], index=2)
-    rsa = st.selectbox("Resplit aces (RSA)", ["No", "Yes"], index=0) == "Yes"
-    dbj_original_only = st.selectbox(
-        "Dealer blackjack: lose original bet only? (DBJ/OBO)", ["Yes", "No"], index=0
-    ) == "Yes"
-    surrender = st.selectbox("Late surrender (LS)", ["Yes", "No"], index=0) == "Yes"
-    total_shoe_cards = decks * 52
-    default_cards_remaining = max(10, int(total_shoe_cards * 0.25))
-    cards_remaining_at_shuffle = st.number_input(
-        "Cards remaining when dealer calls for a shuffle",
-        min_value=10,
-        max_value=total_shoe_cards - 20,
-        value=min(total_shoe_cards - 20, default_cards_remaining),
-        step=1,
-        key=f"cards_remaining_at_shuffle_{decks}",
-        help="The cut card is reached after approximately this many cards have been dealt. The current round is completed before the next shuffle.",
-    )
-    penetration_pct = 100.0 * (total_shoe_cards - int(cards_remaining_at_shuffle)) / total_shoe_cards
-    blackjack_payout_label = st.selectbox("Blackjack payout", ["3:2", "6:5"], index=0)
+    decks=st.selectbox("Decks",[1,2,4,6,8],key="rule_decks",on_change=reset_cut)
+    st.number_input("Cards remaining at shuffle",min_value=0,max_value=52*decks-1,key="rule_cards_remaining",
+                    help="Cut card: finish the current round, then shuffle. 0 means no cut card; exhaustion protection still applies.")
+    st.caption(f"Nominal penetration: {100*(1-S.rule_cards_remaining/(52*decks)):.1f}%")
+    st.selectbox("Dealer procedure",PROCEDURES,key="rule_procedure")
+    st.checkbox("Dealer hits soft 17 (H17)",key="rule_h17")
+    st.checkbox("Double after split (DAS)",key="rule_das")
+    st.selectbox("Doubling rule",DOUBLE_RULES,key="rule_double_rule")
+    st.selectbox("Maximum split hands per original spot",[2,3,4],key="rule_max_hands")
+    st.checkbox("Resplit aces (RSA)",key="rule_rsa")
+    st.checkbox("Late surrender (LS)",key="rule_surrender")
+    st.checkbox("Dealer blackjack: original bet only (DBJ/OBO)",key="rule_dbj_original_only",disabled=S.rule_procedure==PROCEDURES[0],
+                help="Only relevant when dealer blackjack is checked after player actions. OBO returns all extra main bets, even on busted hands.")
+    st.selectbox("Blackjack payout",[1.5,1.2],format_func=lambda x:"3:2" if x==1.5 else "6:5",key="rule_blackjack_pay")
+    with st.expander("Additional table rules"):
+        st.checkbox("Allow mixed ten-value pairs",key="rule_split_mixed_tens")
+        st.checkbox("Reveal hole card when all hands are already resolved",key="rule_reveal_unused_hole")
+    st.divider()
+    st.header("Simulation")
+    st.number_input("Your simultaneous starting hands",min_value=1,max_value=7,key="rule_hands_at_once")
+    st.selectbox("Playing speed units",["Table rounds/hour","Initial player hands/hour"],key="rate_kind",on_change=change_rate_kind)
+    st.number_input("Playing speed",min_value=1/7 if S.rate_kind=="Table rounds/hour" else 1.,max_value=2100.,step=1.,key="rate_value",
+                    help="One table round includes all your initial spots; a split does not produce another table round.")
+    st.number_input("Table rounds to simulate",min_value=1,max_value=2_000_000,step=1_000,key="sim_rounds")
+    st.number_input("Random seed",min_value=0,max_value=2**31-1,step=1,key="sim_seed")
+    if decks<=2 and S.rule_cards_remaining<4*S.rule_hands_at_once:
+        st.warning("Very deep penetration for this number of spots may trigger exhaustion protection.")
 
-rules = Rules(
-    decks=decks,
-    h17=h17,
-    das=das,
-    double_rule=double_rule,
-    max_hands=max_hands,
-    rsa=rsa,
-    dbj_original_only=dbj_original_only,
-    surrender=surrender,
-    blackjack_pay=1.5 if blackjack_payout_label == "3:2" else 1.2,
-    penetration=penetration_pct / 100.0,
-    hands_at_once=int(hands_at_once),
-    rounds_per_hour=int(rounds_per_hour),
-)
+rate=float(S.rate_value)/(S.rule_hands_at_once if S.rate_kind=="Initial player hands/hour" else 1)
+r=Rules(**{k:(rate if k=="rounds_per_hour" else S["rule_"+k]) for k in asdict(Rules())})
+st.caption(f"{r.hands_at_once} starting spot(s) · {rate:g} table rounds/hr · {S.sim_rounds*r.hands_at_once:,} initial hands simulated")
 
-# --------------------------- Session-state defaults --------------------------
-def clone_chart(chart):
-    return {row: dict(values) for row, values in chart.items()}
+def reset_bets():
+    value=float(S.flat_value)
+    S.bet_values={tc:value for tc in COUNTS}; S.bet_inputs=deepcopy(S.bet_values)
+    S.insurance_values=set(); S.insurance_inputs=set(); S.bet_version+=1
 
-if "count_tags" not in st.session_state:
-    st.session_state.count_tags = default_count_tags()
-if "count_editor_version" not in st.session_state:
-    st.session_state.count_editor_version = 0
-if "bet_spread" not in st.session_state:
-    st.session_state.bet_spread = {tc: (1.0 if tc <= 0 else float(min(8, tc + 1))) for tc in range(-10, 11)}
-if "strategy_charts" not in st.session_state:
-    initial_chart = basic_strategy_table(h17, das, double_rule, surrender, decks)
-    st.session_state.strategy_charts = {tc: clone_chart(initial_chart) for tc in range(-10, 11)}
-if "strategy_editor_version" not in st.session_state:
-    st.session_state.strategy_editor_version = 0
+def reset_tags():
+    S.tags=default_count_tags(); S.tag_inputs=deepcopy(S.tags); S.tag_version+=1
 
-# Ensure the session has all rows/count buckets if app version changes.
-for tc in range(-10, 11):
-    st.session_state.strategy_charts.setdefault(tc, clone_chart(basic_strategy_table(h17, das, double_rule, surrender, decks)))
+def clear_chart(tc=None):
+    if tc is None: S.overrides={}
+    else: S.overrides.pop(tc,None)
+    S.chart_signature=None; S.chart_version+=1
 
-# --------------------------- Main tabs ----------------------------------------
-tab_bets, tab_count, tab_play, tab_run = st.tabs([
-    "Betting strategy", "Counting system", "Playing strategy", "Run simulation"
-])
+def copy_chart(tc):
+    current=deepcopy(S.overrides.get(tc,{}))
+    S.overrides={i:deepcopy(current) for i in COUNTS if current}
+    S.chart_signature=None; S.chart_version+=1
 
-with tab_bets:
-    st.subheader("Betting spread by true count")
-    st.write("Enter the wager as a multiple of your base betting unit for each true-count bucket.")
-    bet_frame = pd.DataFrame({
-        "True count": list(range(-10, 11)),
-        "Bet (units)": [st.session_state.bet_spread[tc] for tc in range(-10, 11)],
-    })
-    edited_bets = st.data_editor(
-        bet_frame,
-        hide_index=True,
-        use_container_width=True,
-        key="bet_spread_editor",
-        column_config={
-            "True count": st.column_config.NumberColumn(disabled=True),
-            "Bet (units)": st.column_config.NumberColumn(min_value=0.0, max_value=100.0, step=0.5),
-        },
-    )
-    st.session_state.bet_spread = {
-        int(row["True count"]): float(row["Bet (units)"])
-        for _, row in edited_bets.iterrows()
-    }
-    st.caption("Example: 2.0 means two times your base unit. A zero-unit bet deals a zero-wager hand to keep the shoe moving; it is an approximation of sitting out while other table cards are dealt.")
+bet_tab,count_tab,play_tab,run_tab,settings_tab=st.tabs(["Betting","Counting","Playing strategy","Simulation & results","Save / load"])
 
-with tab_count:
-    st.subheader("Customize your card-counting system")
-    st.write("Hi-Lo is preloaded. Edit any rank to test another balanced or unbalanced count.")
-    tags_frame = pd.DataFrame({
-        "Rank": RANKS,
-        "Count tag": [st.session_state.count_tags[rank] for rank in RANKS],
-    })
-    edited_tags = st.data_editor(
-        tags_frame,
-        hide_index=True,
-        use_container_width=True,
-        key=f"count_tags_editor_v{st.session_state.count_editor_version}",
-        column_config={
-            "Rank": st.column_config.TextColumn(disabled=True),
-            "Count tag": st.column_config.NumberColumn(min_value=-5, max_value=5, step=1),
-        },
-    )
-    st.session_state.count_tags = {
-        str(row["Rank"]): int(row["Count tag"])
-        for _, row in edited_tags.iterrows()
-    }
-    if st.button("Reset counting values to Hi-Lo"):
-        st.session_state.count_tags = default_count_tags()
-        st.session_state.count_editor_version += 1
+with bet_tab:
+    st.subheader("Wager by count")
+    st.caption("Dollar wager per initial spot. Once the round begins, the original wager does not change with the count.")
+    cc1,cc2=st.columns([2,3])
+    cc1.number_input("Flat wager ($)",min_value=0.,max_value=1_000_000.,value=10.,step=1.,key="flat_value")
+    cc2.button("Set all wagers to flat amount",on_click=reset_bets)
+    frame=pd.DataFrame({"Count":list(COUNTS),"Wager ($)":[S.bet_inputs[i] for i in COUNTS],"Insurance":[i in S.insurance_inputs for i in COUNTS]})
+    edit=st.data_editor(frame,hide_index=True,width="stretch",key=f"bets_{S.bet_version}",height=565,
+        column_config={"Count":st.column_config.NumberColumn(disabled=True),
+                       "Wager ($)":st.column_config.NumberColumn(min_value=0.,max_value=1_000_000.,step=.5,required=True,format="$%.2f"),
+                       "Insurance":st.column_config.CheckboxColumn(help="Take insurance if the count at the insurance decision matches this row.")})
+    # Editor state is a delta against an immutable input snapshot. Persist the result separately.
+    S.bet_values={int(x):float(y) for x,y in zip(edit["Count"],edit["Wager ($)"])}
+    S.insurance_values={int(x) for x,y in zip(edit["Count"],edit["Insurance"]) if bool(y)}
+    st.caption("Zero wagers are shadow rounds: the shoe advances, time is counted, and no money is wagered. Insurance, if enabled, is evaluated after the initial exposed cards and pays 2:1 on a dealer natural.")
+
+with count_tab:
+    st.subheader("Counting system")
+    frame=pd.DataFrame({"Rank":RANKS,"Count tag":[float(S.tag_inputs[x]) for x in RANKS]})
+    edit=st.data_editor(frame,hide_index=True,width="stretch",key=f"tags_{S.tag_version}",
+        column_config={"Rank":st.column_config.TextColumn(disabled=True),
+                       "Count tag":st.column_config.NumberColumn(min_value=-100.,max_value=100.,step=.5,required=True)})
+    S.tags={a:float(b) for a,b in zip(edit["Rank"],edit["Count tag"])}
+    st.button("Restore Hi-Lo tags",on_click=reset_tags)
+    st.number_input("Initial running count at each shuffle",key="initial_count",step=1.)
+    st.selectbox("Lookup mode",["True count","Running count"],key="count_mode")
+    st.selectbox("Integer count convention",ROUNDING,key="rounding")
+    st.selectbox("True-count denominator",["Unseen cards","Physical shoe"],key="divisor",
+                 help="Unseen cards includes hidden/dealt-but-unrevealed cards; physical shoe uses only undealt cards.")
+    net=4*sum(S.tags.values())
+    st.caption(f"Net tag sum across one full deck: {net:+g}. A nonzero sum indicates an unbalanced count. Count bins outside ±10 use the nearest endpoint.")
+
+with play_tab:
+    st.subheader("Count-specific decision chart")
+    st.caption("The chart displays the effective action. A changed action that differs from the default overrides that cell at the selected count. Choose Auto to restore that cell's default.")
+    tc=st.selectbox("True/running count bucket",COUNTS,index=10,format_func=lambda x:f"{x:+d}",key="edit_tc")
+    basic=baseline_for(r)
+    sig=(tc,tuple((k,repr(v)) for k,v in asdict(r).items() if k not in ("rounds_per_hour","cards_remaining","hands_at_once")))
+    if S.chart_signature!=sig:
+        S.chart_signature=sig; S.chart_version+=1
+        S.chart_input={row:{up:S.overrides.get(tc,{}).get(row,{}).get(up,basic[row][up]) for up in UPCARDS} for row in ALL_ROWS}
+    auto_reset=[False]
+    def edit_table(rows,label):
+        pnames={p: ("Hard "+p[1:] if p.startswith("H") else "Soft "+p[1:] if p.startswith("S") else "Pair "+p[1:]+"/"+p[1:]) for p in rows}
+        frame=pd.DataFrame([{"Player hand":pnames[row],**S.chart_input[row]} for row in rows])
+        group_actions=ACTIONS if rows==PAIR_ROWS else [a for a in ACTIONS if a not in ("P","Rp","T")]
+        choices=group_actions+["Auto"]
+        edited=st.data_editor(frame,hide_index=True,width="stretch",key=f"chart_{S.chart_version}_{label}",
+            column_config={"Player hand":st.column_config.TextColumn(disabled=True,pinned=True),
+                           **{up:st.column_config.SelectboxColumn(options=choices,required=True) for up in UPCARDS}})
+        overrides={}
+        for row,(_,values) in zip(rows,edited.iterrows()):
+            cols={}
+            for up in UPCARDS:
+                value=str(values[up])
+                if value=="Auto":
+                    auto_reset[0]=True
+                    continue
+                old=S.overrides.get(tc,{}).get(row,{}).get(up)
+                if value in group_actions and (value!=basic[row][up] or value==old):
+                    cols[up]=value
+            if cols: overrides[row]=cols
+        return overrides
+    hard,soft,pairs=st.tabs(["Hard totals","Soft totals","Pairs"])
+    current={}
+    with hard: current.update(edit_table(HARD_ROWS,"hard"))
+    with soft: current.update(edit_table(SOFT_ROWS,"soft"))
+    with pairs: current.update(edit_table(PAIR_ROWS,"pairs"))
+    if current: S.overrides[tc]=current
+    else: S.overrides.pop(tc,None)
+    if auto_reset[0]:
+        S.chart_signature=None
         st.rerun()
-    st.info("Running count updates when a card is exposed. The dealer's hole card is not counted until it is revealed. True count is truncated toward zero and capped at -10/+10 for lookups.")
+    n_overrides=sum(len(cols) for ch in S.overrides.values() for cols in ch.values())
+    c1,c2,c3=st.columns(3)
+    c1.button("Reset this count",on_click=clear_chart,args=(tc,))
+    c2.button("Reset all counts",on_click=clear_chart)
+    c3.button("Copy these overrides to every count",on_click=copy_chart,args=(tc,))
+    st.caption(f"{n_overrides:,} overridden cells across all counts.")
+    with st.expander("Action legend and baseline assumptions"):
+        st.markdown("**H** hit · **S** stand · **D** double or hit · **Ds** double or stand · **P** split or use total chart · **R** surrender or hit · **Rs** surrender or stand · **Rp** surrender or split · **T** use hard/soft total chart.\n\nThe default is a total-dependent starting strategy, not a composition-optimized chart for every rule set; especially verify single-deck, double-deck and no-peek games. Overrides never make prohibited actions legal. Split aces get one additional card except permitted resplits.")
+        st.link_button("Independent basic strategy calculator","https://wizardofodds.com/games/blackjack/strategy/calculator/")
 
-with tab_play:
-    st.subheader("Full playing-decision chart")
-    st.write("Each true-count bucket has its own editable chart. The chart is consulted again before every player action, so a hit can change the true count and the next decision. If you change casino rules, use the reset button below to regenerate the basic-strategy baseline for the new rules.")
-    selected_tc = st.selectbox("Edit decisions at true count", list(range(-10, 11)), index=10, format_func=lambda x: f"TC {x:+d}")
-    selected_chart = st.session_state.strategy_charts[selected_tc]
+cfg=SimConfig(rounds=int(S.sim_rounds),bets=deepcopy(S.bet_values),count_tags=deepcopy(S.tags),
+              strategy=deepcopy(S.overrides),seed=int(S.sim_seed),initial_count=float(S.initial_count),
+              count_mode=S.count_mode,rounding=S.rounding,divisor=S.divisor,insurance=set(S.insurance_values))
+try:
+    validate(r,cfg); config_json=dump_settings(r,cfg); config_error=None
+except ValueError as exc:
+    config_error=str(exc); config_json=None
 
-    hard_tab, soft_tab, pair_tab = st.tabs(["Hard totals", "Soft totals", "Pairs"])
-    for editor_tab, row_list, group_name, display_names in [
-        (hard_tab, HARD_ROWS, "hard", {r: r.replace("H", "Hard ") for r in HARD_ROWS}),
-        (soft_tab, SOFT_ROWS, "soft", {r: r.replace("S", "Soft ") for r in SOFT_ROWS}),
-        (pair_tab, PAIR_ROWS, "pairs", {r: ("Pair " + r[1:] + "s") for r in PAIR_ROWS}),
-    ]:
-        with editor_tab:
-            frame = pd.DataFrame([
-                {"Player hand": display_names[row], **selected_chart[row]}
-                for row in row_list
-            ])
-            edited = st.data_editor(
-                frame,
-                key=f"playing_chart_v{st.session_state.strategy_editor_version}_tc_{selected_tc}_{group_name}",
-                hide_index=True,
-                use_container_width=True,
-                column_config={
-                    "Player hand": st.column_config.TextColumn(disabled=True),
-                    **{
-                        up: st.column_config.SelectboxColumn(
-                            options=ACTIONS,
-                            help="H hit · S stand · D double otherwise hit · Ds double otherwise stand · P split · R surrender otherwise hit · Rs surrender otherwise stand",
-                        )
-                        for up in UPCARDS
-                    },
-                },
-            )
-            for _, row in edited.iterrows():
-                internal_row = next(key for key, name in display_names.items() if name == row["Player hand"])
-                selected_chart[internal_row] = {up: str(row[up]) for up in UPCARDS}
-    st.session_state.strategy_charts[selected_tc] = selected_chart
+def money(x,dec=2): return f"${x:,.{dec}f}"
+def percent(x): return "—" if x is None else f"{100*x:.3f}%"
 
-    left, right, third = st.columns(3)
-    if left.button("Reset all charts to basic strategy", use_container_width=True):
-        baseline = basic_strategy_table(h17, das, double_rule, surrender, decks)
-        st.session_state.strategy_charts = {tc: clone_chart(baseline) for tc in range(-10, 11)}
-        st.session_state.strategy_editor_version += 1
-        st.rerun()
-    if right.button("Copy this chart to all true counts", use_container_width=True):
-        st.session_state.strategy_charts = {tc: clone_chart(selected_chart) for tc in range(-10, 11)}
-        st.session_state.strategy_editor_version += 1
-        st.rerun()
-    if third.button("Restore this count to basic strategy", use_container_width=True):
-        baseline = basic_strategy_table(h17, das, double_rule, surrender, decks)
-        st.session_state.strategy_charts[selected_tc] = clone_chart(baseline)
-        st.session_state.strategy_editor_version += 1
-        st.rerun()
-
-    st.caption("Action fallbacks: D = hit if doubling is unavailable; Ds = stand if doubling is unavailable; R = hit if surrender is unavailable; Rs = stand if surrender is unavailable. Splitting and doubling are still constrained by the selected casino rules.")
-
-with tab_run:
-    st.subheader("Run Monte Carlo simulation")
-    st.write("The simulator runs one continuous shoe, shuffles at the selected penetration, tracks exposed cards, and uses the count-specific chart for each decision.")
-    st.caption("American hole-card with dealer peek is fixed. With a peek before player actions, dealer blackjack is resolved before any doubles or splits, so the DBJ/OBO selection has no practical effect in this game mode.")
-    if st.button("Run simulation", type="primary", use_container_width=True):
-        count_charts = {
-            tc: clone_chart(st.session_state.strategy_charts[tc])
-            for tc in range(-10, 11)
-        }
-        config = SimConfig(
-            rounds=int(rounds),
-            unit_bet=float(unit_bet),
-            bet_spread={int(k): float(v) for k, v in st.session_state.bet_spread.items()},
-            count_tags={str(k): int(v) for k, v in st.session_state.count_tags.items()},
-            strategy=count_charts,
-            seed=int(seed),
-        )
+with run_tab:
+    st.subheader("Run simulation")
+    st.write(f"{cfg.rounds:,} table rounds at {r.rounds_per_hour:g} rounds/hour.")
+    if cfg.rounds*r.hands_at_once>=1_000_000:
+        st.caption("This larger simulation may take several minutes on a shared cloud server.")
+    if config_error: st.error(config_error)
+    if st.button("Run simulation",type="primary",width="stretch",disabled=config_error is not None):
+        S.pop("last_result",None)
+        bar=st.progress(0.,text="Simulating shoes...")
         try:
-            with st.spinner(f"Simulating {rounds:,} rounds..."):
-                result = run_simulation(rules, config)
-            st.session_state.last_result = result
-            st.session_state.last_result_settings = {
-                "rounds": int(rounds), "decks": decks, "penetration": penetration_pct,
-                "h17": h17, "das": das, "double_rule": double_rule,
-                "hands_at_once": int(hands_at_once), "rounds_per_hour": int(rounds_per_hour),
-            }
-        except Exception as exc:
-            st.error(f"Simulation failed: {exc}")
+            # Throttle UI updates, which otherwise dominate the simulation at large sizes.
+            last=[-1]
+            def update(x):
+                n=int(x*100)
+                if n!=last[0]: bar.progress(x,text=f"Simulating shoes... {n}%"); last[0]=n
+            out=run_simulation(r,cfg,update)
+            S.last_result=out; S.last_config=config_json
+        except (ValueError,RuntimeError) as exc:
+            st.error(f"Simulation could not finish: {exc}")
+        finally:
+            bar.empty()
+    if "last_result" not in S:
+        st.info("Configure rules, wagers and playing decisions, then run the simulation.")
+    else:
+        o=S.last_result
+        if S.get("last_config")!=config_json: st.warning("Settings have changed since this result. Run again to update.")
+        if o["void_rounds"] or o["early_shuffles"]:
+            st.warning(f"Exhaustion protection: {o['void_rounds']:,} void/refunded rounds; {o['early_shuffles']:,} safety shuffles. Voids consume time but carry no wagers. For a conventional cut-card result increase cards remaining or reduce spots.")
+        if o["initial_action"]==0: st.warning("No positive main wager was settled; return percentages are undefined.")
+        a,b,c,d=st.columns(4)
+        a.metric("Estimated EV/hour",money(o["ev_per_hour"]))
+        b.metric("EV per initial spot",money(o["ev_per_player_spot"],3))
+        c.metric("Return on initial wagers",percent(o["return_on_initial"]))
+        d.metric("Hourly volatility (approx.)",money(o["hourly_sd"]))
+        st.caption(f"Approximate 95% Monte Carlo interval for EV/hour: {money(o['ev_hour_ci_low'])} to {money(o['ev_hour_ci_high'])}. Based on {o['shoe_clusters']:,} shuffled-shoe clusters; it measures sampling error, not future-session profit.")
+        if o["shoe_clusters"]<30: st.warning("Few shoe clusters; the confidence interval and risk estimates may be unreliable.")
+        e,f,g,h=st.columns(4)
+        e.metric("Total simulated P&L",money(o["total_profit"]))
+        f.metric("Avg. initial bet (active spot)",money(o["avg_initial_bet"]))
+        g.metric("Return on total action",percent(o["return_on_action"]))
+        h.metric("Total wagered",money(o["total_wagered"]))
+        st.subheader("Profit path")
+        path=pd.DataFrame(o["profit_path"],columns=["Round","Cumulative profit ($)"]).set_index("Round")
+        st.line_chart(path)
+        st.subheader("Results by count at the start of the round")
+        rows=[]
+        for i in COUNTS:
+            x=o["by_count"][i]; n=x["rounds"]
+            rows.append({"Count":i,"Rounds":n,"Bet rounds":x["active_rounds"],"Initial wagers ($)":x["initial_action"],
+                         "Total action ($)":x["action"],"Profit ($)":x["profit"],
+                         "Profit/round ($)":x["profit"]/n if n else 0.,
+                         "Return (%)":100*x["profit"]/x["initial_action"] if x["initial_action"] else None})
+        df=pd.DataFrame(rows)
+        st.bar_chart(df.set_index("Count")[["Profit ($)"]])
+        st.dataframe(df,hide_index=True,width="stretch")
+        st.download_button("Download count results CSV",df.to_csv(index=False).encode(),"blackjack_count_results.csv","text/csv")
+        st.subheader("Round and hand accounting")
+        summary={"Table rounds":o["rounds"],"Initial spots incl. shadow/void":o["initial_hands"],"Settled positive-bet initial spots":o["active_initial_hands"],
+                 "Winning final hands":o["wins"],"Losing final hands":o["losses"],"Push/refund hands":o["pushes"],
+                 "Splits":o["splits"],"Doubles":o["doubles"],"Surrenders":o["surrenders"],"Natural blackjacks":o["blackjacks"],
+                 "Cut-card shuffles":o["cut_shuffles"],"Safety shuffles":o["early_shuffles"],"Voided rounds":o["void_rounds"]}
+        st.dataframe(pd.DataFrame(list(summary.items()),columns=["Metric","Count"]),hide_index=True,width="stretch")
+        st.caption(f"Insurance action: {money(o['insurance_action'])}; net insurance profit: {money(o['insurance_profit'])}.")
+        st.subheader("Approximate chance of finishing down")
+        risk=pd.DataFrame([{"Hours":x,"Probability of net loss":f"{p:.1%}"} for x,p in o["loss_probability_by_hours"].items()])
+        st.dataframe(risk,hide_index=True,width="stretch")
+        st.caption("Normal approximation using shoe-level variance. These are not bankroll ruin probabilities or guarantees; large-tail risks can be understated. More rounds generally reduce Monte Carlo error, not gambling risk.")
 
-    if "last_result" in st.session_state:
-        r = st.session_state.last_result
-        st.divider()
-        st.subheader("Simulation results")
-        col1, col2, col3, col4 = st.columns(4)
-        col1.metric("Expected profit / hour", f"${r['ev_per_hour']:,.2f}")
-        col2.metric("Expected profit / round", f"${r['ev_per_round']:,.3f}")
-        col3.metric("Expected profit / player spot", f"${r['ev_per_player_spot']:,.3f}")
-        col4.metric("Return on total action", f"{r['return_on_action'] * 100:,.3f}%")
-
-        col5, col6, col7, col8 = st.columns(4)
-        col5.metric("Total simulated profit", f"${r['total_profit']:,.2f}")
-        col6.metric("Hourly profit standard deviation", f"${r['hourly_sd']:,.2f}")
-        col7.metric("Rounds simulated", f"{r['rounds']:,}")
-        col8.metric("Shuffles", f"{r['shuffles']:,}")
-
-        st.caption(
-            f"Approximate 95% Monte Carlo confidence interval for EV/hour: "
-            f"${r['ev_hour_ci_low']:,.2f} to ${r['ev_hour_ci_high']:,.2f}. "
-            "This interval measures simulation sampling error, not uncertainty in the model assumptions."
-        )
-
-        st.subheader("Estimated chance of finishing down")
-        risk_frame = pd.DataFrame([
-            {"Time played": f"{hours} hour(s)", "Approx. probability of net loss": f"{prob * 100:.2f}%"}
-            for hours, prob in r["loss_probability_by_hours"].items()
-        ])
-        st.dataframe(risk_frame, hide_index=True, use_container_width=True)
-        st.caption("Risk estimates use a normal approximation based on simulated round variance. Shoe-level dependence and non-normal tails mean these are estimates, not guarantees.")
-
-        st.subheader("Profit contribution by true count")
-        count_rows = []
-        for tc in range(-10, 11):
-            n = r["rounds_by_tc"].get(tc, 0)
-            count_rows.append({
-                "True count": f"{tc:+d}",
-                "Rounds": n,
-                "Profit ($)": r["profit_by_tc"].get(tc, 0.0),
-                "Action ($)": r["wager_by_tc"].get(tc, 0.0),
-                "Profit / round ($)": r["profit_by_tc"].get(tc, 0.0) / n if n else 0.0,
-            })
-        count_frame = pd.DataFrame(count_rows)
-        st.dataframe(count_frame, hide_index=True, use_container_width=True)
-        chart = alt.Chart(count_frame).mark_bar().encode(
-            x=alt.X("True count:O", sort=[f"{tc:+d}" for tc in range(-10, 11)], title="Initial true count when wager placed"),
-            y=alt.Y("Profit ($):Q", title="Net profit ($)"),
-            tooltip=["True count", "Rounds", "Profit ($)", "Action ($)"],
-        ).properties(height=320)
-        st.altair_chart(chart, use_container_width=True)
-
-        st.subheader("Hand outcomes")
-        outcomes = r["wins"] + r["losses"] + r["pushes"]
-        oc1, oc2, oc3 = st.columns(3)
-        oc1.metric("Winning hands", f"{r['wins']:,}")
-        oc2.metric("Losing hands", f"{r['losses']:,}")
-        oc3.metric("Pushes", f"{r['pushes']:,}")
-        st.caption(f"Resolved hand outcomes: {outcomes:,}. Split hands count as separate outcomes; rounds are the initial deals across all selected spots.")
+with settings_tab:
+    st.subheader("Save and restore your configuration")
+    st.caption("Download a settings file to retain all editable count tags, wagers, insurance choices, and playing overrides.")
+    if config_json:
+        st.download_button("Download settings JSON",config_json,"blackjack_settings.json","application/json")
+    uploaded=st.file_uploader("Upload saved settings JSON",type=["json"])
+    if st.button("Load settings",disabled=uploaded is None):
+        try:
+            S.pending_settings=load_settings(uploaded.getvalue())
+            st.rerun()
+        except ValueError as exc: st.error(str(exc))
+    st.caption("Settings are held in your current browser session unless you export them. Importing settings replaces this session's settings and clears the previous result.")
 
 st.divider()
-st.caption("Research-use simulator. Results depend on model assumptions, strategy accuracy, shuffle penetration, table speed, and finite simulation size. Review the chart and validate edge cases before relying on an EV estimate.")
+st.caption("Research simulator. No profit is guaranteed. Results depend on the accuracy of the selected strategy, rule assumptions, and simulation size.")
