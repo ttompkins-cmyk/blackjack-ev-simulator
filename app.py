@@ -1,4 +1,4 @@
-"""Blackjack EV Simulator v3.3 | Single-file deployment edition.
+"""Blackjack EV Simulator v3.5 | Single-file deployment edition.
 
 The V3 engine, BJA rules, settings and Streamlit interface are bundled here.
 No local Python-module imports are required. Run: streamlit run app.py
@@ -11,7 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import operator
 
-BASELINES=("Blackjack Apprenticeship","Legacy rule-adjusted")
+BASELINES=("Blackjack Apprenticeship","Legacy rule-adjusted","Single-deck basic strategy")
+PRESETS=("Hi-Lo / BJA (original)","Father’s single-deck strategy")
 BASES=("True count","Running count","Selected count","Integer bucket")
 COMPARISONS=(">=",">","<=","<","==")
 PLAY_ACTIONS=("H","S","D","Ds","P","T")
@@ -125,7 +126,7 @@ def expand_bets(points,counts):
 # ==========================================================================
 # BLACKJACK ENGINE
 # ==========================================================================
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from collections import deque
 from typing import Callable
 import math
@@ -229,6 +230,21 @@ class SimConfig:
     deck_rounding: str=DECK_ROUNDING[0]
 
 
+def simulator_preset(name: str=PRESETS[0]) -> tuple[Rules,SimConfig]:
+    """Return independent, editable configurations; wagers are placeholders."""
+    if name==PRESETS[0]:
+        return Rules(),SimConfig(deviations=bja_deviations(),insurance_mode="Threshold")
+    if name==PRESETS[1]:
+        # The historical wager spread and actual casino rules were not supplied.
+        # Keep ordinary app defaults other than the explicitly specified game.
+        return Rules(decks=1,cards_remaining=26),SimConfig(
+            count_tags={rank:-2. if RANK_VALUE[rank]==10 else 1. for rank in RANKS},
+            count_mode="Running count",initial_count=0.,baseline=BASELINES[2],
+            deviations=[],strategy={},insurance_mode="Threshold",
+            insurance_threshold=4.,insurance_basis="Running count")
+    raise ValueError("Unknown simulator preset.")
+
+
 def validate(r: Rules, c: SimConfig) -> None:
     for flag in ("h17","das","rsa","dbj_original_only","surrender","reveal_unused_hole","split_mixed_tens"):
         if type(getattr(r,flag)) is not bool: raise ValueError(f"{flag} must be true or false.")
@@ -318,6 +334,32 @@ def basic_strategy_table(h17=True,das=True,double_rule=DOUBLE_RULES[0],surrender
 def baseline_for(r:Rules)->Chart:
     return basic_strategy_table(r.h17,r.das,r.double_rule,r.surrender,r.decks,r.procedure,r.dbj_original_only)
 
+def single_deck_chart(r:Rules)->Chart:
+    """Total-dependent single-deck strategy, adjusted for H17/S17, DAS and LS.
+    Reference: https://blackjackcoach.net/basic-strategy/single-deck/
+    Uncommon no-peek and restricted-doubling rules remain approximations.
+    For other deck counts, use the existing deck-aware baseline.
+    """
+    b=baseline_for(r)
+    if r.decks!=1: return b
+    b["H12"]["3"]="H"
+    b["S18"]["2"]="S"
+    b["S18"]["A"]="H" if r.h17 else "S"
+    unrestricted=r.double_rule==DOUBLE_RULES[0]
+    for total in ("S13","S14"):
+        b[total]["4"]="D" if unrestricted else "H"
+    # Single-deck pair rules, with legal total fallback if splitting is unavailable.
+    b["P2"]["3"]="P"
+    b["P3"]["8"]="P" if r.das else "T"
+    b["P4"]["4"]="P" if r.das else "T"
+    b["P6"]["2"]="P"
+    b["P6"]["7"]="P" if r.das else "T"
+    b["P7"]["8"]="P" if r.das else "T"
+    b["P7"]["10"]="Rs" if r.surrender else "S"
+    b["P7"]["A"]="R" if r.surrender and r.h17 else "T"
+    b["P9"]["A"]="P" if r.h17 and r.das and (r.procedure==PROCEDURES[0] or r.dbj_original_only) else "T"
+    return b
+
 def effective_chart(r: Rules, c:SimConfig, tc:int)->Chart:
     b=baseline_for(r)
     for row,cols in c.strategy.get(tc,{}).items(): b[row].update(cols)
@@ -332,7 +374,7 @@ class StrategyPlan:
     """Compiled lookup by hand/upcard. No per-decision chart copies."""
     def __init__(self,r:Rules,c:SimConfig):
         self.r=r; self.c=c
-        self.base=bja_play_chart(r) if c.baseline==BASELINES[0] else baseline_for(r)
+        self.base=bja_play_chart(r) if c.baseline==BASELINES[0] else single_deck_chart(r) if c.baseline==BASELINES[2] else baseline_for(r)
         self.index={}
         for d in c.deviations:
             if d.enabled: self.index.setdefault((d.section,d.hand,d.dealer),[]).append(d)
@@ -650,8 +692,9 @@ class _FastShoe:
 class _FastPlan:
     """Compile chart cells and ordered thresholds once; common static cells
     need no count calculation at all. Dynamic cells retain raw TC/RC semantics."""
-    __slots__ = ("play", "surr", "insurance", "true_mode")
+    __slots__ = ("play", "surr", "insurance", "true_mode", "changed")
     def __init__(self, r, c):
+        self.changed=False
         ref = StrategyPlan(r,c)
         self.true_mode = c.count_mode == "True count"
         def basis_index(basis):
@@ -681,8 +724,7 @@ class _FastPlan:
         if c.insurance_mode == "Never": self.insurance = None
         elif c.insurance_mode == "Legacy buckets": self.insurance = (2, frozenset(c.insurance))
         else: self.insurance=(basis_index(c.insurance_basis),c.insurance_threshold)
-    @staticmethod
-    def resolve(cell, shoe):
+    def resolve(self,cell, shoe):
         if isinstance(cell,str): return cell
         a,rules,overrides=cell
         # Only dynamic chart cells calculate these values.
@@ -694,6 +736,7 @@ class _FastPlan:
         if overrides is not None:
             x=overrides[bucket+10]
             if x is not None: a=x
+        if a!=cell[0]: self.changed=True
         return a
     def insured(self, shoe):
         if self.insurance is None: return False
@@ -709,9 +752,19 @@ def _fast_round(shoe, r, plan, bet):
     deal=shoe.deal; expose=shoe.expose
     positive=bet>0
     # The dealing order, including deferred split siblings, matches play_round.
-    first=[deal() for _ in range(n)]
-    up=deal(); dv=_VALUES[up]; u=_UP_INDEX[up]
-    hands=[(a,deal(),i,bet,False,False) for i,a in enumerate(first)]
+    if n==1:
+        # The initial deal is guaranteed to fit by the cut-card guard.
+        pos=shoe.position; cards=shoe.cards; tags=shoe.tags
+        if pos+3>shoe.size: raise ShoeExhausted()
+        a=cards[pos]; up=cards[pos+1]; b=cards[pos+2]
+        shoe.running_count=shoe.running_count+tags[a]+tags[up]+tags[b]
+        shoe.position=pos+3
+        hands=[(a,b,0,bet,False,False)]
+    else:
+        first=[deal() for _ in range(n)]
+        up=deal()
+        hands=[(a,deal(),i,bet,False,False) for i,a in enumerate(first)]
+    dv=_VALUES[up]; u=_UP_INDEX[up]
     hole=deal(False) if r.procedure!=PROCEDURES[2] else 0
     insurance=bet*n/2 if up==14 and plan.insured(shoe) else 0.
     rr.insurance_action=insurance
@@ -724,7 +777,8 @@ def _fast_round(shoe, r, plan, bet):
         elif p<0: rr.losses+=1
         else: rr.pushes+=1
     if positive:
-        rr.blackjacks=sum(_VALUES[a]+_VALUES[b]==11 and (a==14 or b==14) for a,b,*_ in hands)
+        for a,b,_,_,_,_ in hands:
+            if (a==14 or b==14) and _VALUES[a]+_VALUES[b]==11: rr.blackjacks+=1
     if r.procedure==PROCEDURES[0] and dealer_bj:
         expose(hole)
         for a,b,*_ in hands:
@@ -732,7 +786,7 @@ def _fast_round(shoe, r, plan, bet):
         rr.insurance_profit=2*insurance
         rr.profit+=rr.insurance_profit
         return rr
-    pending=hands[::-1]; completed=[]; created=[1]*n
+    pending=hands; pending.reverse(); completed=[]; created=[1]*n; live=False
     play=plan.play; surr=plan.surr; resolve=plan.resolve
     unrestricted=r.double_rule==DOUBLE_RULES[0]
     min_double=9 if r.double_rule==DOUBLE_RULES[1] else 10
@@ -752,10 +806,14 @@ def _fast_round(shoe, r, plan, bet):
             idx=row*10+u
             can_split=pair and (r.split_mixed_tens or a==b) and created[root]<r.max_hands and (not split_aces or r.rsa)
             can_surrender=r.surrender and not split and size==2
-            if can_surrender and resolve(surr[idx],shoe)=="Surrender":
+            if can_surrender:
+                ls=surr[idx]
+                if type(ls) is not str: ls=resolve(ls,shoe)
+            if can_surrender and ls=="Surrender":
                 action="R"
             else:
-                action=resolve(play[idx],shoe)
+                action=play[idx]
+                if type(action) is not str: action=resolve(action,shoe)
                 if action=="Rp": action="R" if can_surrender else "P"
                 if action=="T" or (action=="P" and not can_split):
                     action=resolve(play[totalrow*10+u],shoe)
@@ -782,7 +840,9 @@ def _fast_round(shoe, r, plan, bet):
             soft=ace and hard<=11
             total=hard+10 if soft else hard
             if double: break
-        if not did_split: completed.append((total,wager,root,natural_hand,surrendered))
+        if not did_split:
+            completed.append((total,wager,root,natural_hand,surrendered))
+            if not surrendered and not natural_hand and total<=21: live=True
     if not hole: hole=deal(False)
     dealer_hard=dv+_VALUES[hole]; dealer_ace=up==14 or hole==14
     dealer_bj=dealer_hard==11 and dealer_ace
@@ -796,7 +856,6 @@ def _fast_round(shoe, r, plan, bet):
         else:
             for total,wager,root,nat,surrendered in completed: record(0. if nat else -wager,wager)
     else:
-        live=any(not sur and not nat and total<=21 for total,wager,root,nat,sur in completed)
         if live or r.reveal_unused_hole or r.procedure!=PROCEDURES[0]: expose(hole)
         soft=dealer_ace and dealer_hard<=11
         d=dealer_hard+10 if soft else dealer_hard
@@ -832,6 +891,74 @@ class _ShoeMoments:
             ss=self.m2_p-2*mean*self.cov+mean*mean*self.m2_n+self.k*residual*residual
             return math.sqrt(max(0., self.k/(self.k-1)*ss/n))
         return math.sqrt(statistics.variance(single_shoe_profits)) if n>1 else 0.
+
+def compare_bja(r,c,progress=None):
+    """Matched-shoe estimates. Insurance changes payouts, never card consumption."""
+    validate(r,c)
+    if c.baseline!=BASELINES[0]: raise ValueError("Select the BJA baseline.")
+    basic=replace(c,deviations=[],strategy={})
+    full_plan=_FastPlan(r,c); basic_plan=_FastPlan(r,basic)
+    full=_FastShoe(r,c,random.Random(c.seed))
+    other=_FastShoe(r,basic,random.Random(c.seed))
+    limit=max(r.cut_cards,2*r.hands_at_once+1)
+    bets=c.bets; rate=r.rounds_per_hour
+    k=nf=nb=voids=0; pf=pb=ins=0.
+    # Cross-products for paired shoe residuals, constant memory.
+    cross=[[0.]*4 for _ in range(4)]
+    tick=0
+    while min(nf,nb)<c.rounds:
+        if k: full.shuffle()
+        other.cards=full.cards
+        other.position=other.hidden=0; other.running_count=other.initial
+        x=y=0.; u=v=0
+        while full.size-full.position>limit:
+            u+=1
+            same=(full.position==other.position and full.hidden==other.hidden and
+                  full.running_count==other.running_count)
+            full_plan.changed=False
+            try:
+                rr=_fast_round(full,r,full_plan,bets[full.bucket()])
+            except ShoeExhausted:
+                voids+=1
+                break
+            x+=rr.profit
+            # Reuse only rounds that began identically and never selected
+            # a non-baseline chart cell. Otherwise replay from the saved state.
+            if same and not full_plan.changed:
+                other.position=full.position; other.hidden=full.hidden
+                other.running_count=full.running_count
+                v+=1; y+=rr.profit-rr.insurance_profit; ins+=rr.insurance_profit
+            elif other.size-other.position>limit:
+                v+=1
+                try:
+                    b=_fast_round(other,r,basic_plan,bets[other.bucket()])
+                    y+=b.profit-b.insurance_profit; ins+=b.insurance_profit
+                except ShoeExhausted: voids+=1
+        while other.size-other.position>limit:
+            v+=1
+            try:
+                b=_fast_round(other,r,basic_plan,bets[other.bucket()])
+                y+=b.profit-b.insurance_profit; ins+=b.insurance_profit
+            except ShoeExhausted:
+                voids+=1
+                break
+        nf+=u; nb+=v; pf+=x; pb+=y; k+=1
+        values=(x,u,y,v)
+        for i,a in enumerate(values):
+            for j in range(i+1): cross[i][j]+=a*values[j]
+        pct=min(100,100*min(nf,nb)//c.rounds)
+        if progress and pct>tick: progress(pct/100); tick=pct
+    f=pf/nf; b=pb/nb; delta=(f-b)*rate
+    ci=None
+    if k>=30:
+        # Influence of shoe i: (profit_f - f*n_f)/N_f - (profit_b - b*n_b)/N_b.
+        w=(1/nf,-f/nf,-1/nb,b/nb)
+        var=math.fsum(cross[i][j]*w[i]*w[j]*(1 if i==j else 2)
+                      for i in range(4) for j in range(i+1))
+        half=1.96*rate*math.sqrt(max(0.,var)*k/(k-1))
+        ci=(delta-half,delta+half)
+    return dict(basic=b*rate,insured=(pb+ins)/nb*rate,full=f*rate,delta=delta,
+                ci=ci,shoes=k,basic_n=nb,full_n=nf,voids=voids)
 
 def run_simulation(rules:Rules,cfg:SimConfig,progress:Callable[[float],None]|None=None)->dict:
     validate(rules,cfg)
@@ -982,7 +1109,8 @@ if __name__ == "__main__":
     """,unsafe_allow_html=True)
 
     def initialize(r=None,c=None):
-        r=r or Rules(); c=c or SimConfig(deviations=bja_deviations(),insurance_mode="Threshold")
+        if r is None or c is None:
+            r,c=simulator_preset()
         for k,v in asdict(r).items(): S["rule_"+k]=v
         S.rule_cards_remaining=r.cut_cards
         S.rate_kind="Table rounds/hour"; S.rate_value=float(r.rounds_per_hour)
@@ -1002,9 +1130,17 @@ if __name__ == "__main__":
     if not S.get("ready_v3"): initialize()
     if "deck_rounding" not in S: S.deck_rounding=DECK_ROUNDING[0]
     if "pending_settings" in S:
-        r,c=S.pop("pending_settings"); initialize(r,c); S.pop("last_result",None)
+        r,c=S.pop("pending_settings"); initialize(r,c); S.pop("last_result",None); S.pop("comparison",None)
         S.notice="Settings loaded."
     if S.get("notice"): st.success(S.pop("notice"))
+
+    def load_preset():
+        r,c=simulator_preset(S.preset_choice)
+        if S.preset_choice==PRESETS[1]:
+            # No betting spread was specified for this strategy; retain the
+            # user's last valid wager schedule instead of imposing one.
+            c.bets=deepcopy(S.bet_values)
+        S.pending_settings=r,c
 
     def reset_cut():
         S.rule_cards_remaining=S.rule_decks*13
@@ -1013,9 +1149,16 @@ if __name__ == "__main__":
         if S.rate_kind=="Initial player hands/hour" and S.rate_value<1:
             S.rate_value=1.
 
-    st.markdown('<div class="hero"><h1>Blackjack EV Simulator</h1><p>Version 3.3 &nbsp;·&nbsp; Threshold strategy &nbsp;·&nbsp; Shoe simulation</p></div>',unsafe_allow_html=True)
+    st.markdown('<div class="hero"><h1>Blackjack EV Simulator</h1><p>Version 3.5 &nbsp;·&nbsp; Threshold strategy &nbsp;·&nbsp; Shoe simulation</p></div>',unsafe_allow_html=True)
 
     with st.sidebar:
+        st.header("Strategy presets")
+        st.selectbox("Preset",PRESETS,key="preset_choice")
+        st.button("Load preset",on_click=load_preset,width="stretch",
+                  help="Load the selected rules and strategy and clear previous results. The father’s preset keeps your current wagers; the original preset restores the original settings.")
+        if S.preset_choice==PRESETS[1]:
+            st.caption("1 deck · 26 cards cut · A–9 +1 / 10–K −2 · RC insurance ≥ +4 · no playing deviations. Keeps your current wagers; other rules editable.")
+        st.divider()
         st.header("Casino rules")
         decks=st.selectbox("Decks",[1,2,4,6,8],key="rule_decks",on_change=reset_cut)
         st.number_input("Cards remaining at shuffle",min_value=0,max_value=52*decks-1,key="rule_cards_remaining",
@@ -1075,7 +1218,8 @@ if __name__ == "__main__":
     bet_tab,count_tab,play_tab,run_tab,settings_tab=st.tabs(["Betting & insurance","Counting","Strategy & deviations","Simulation & results","Save / load"])
 
     with bet_tab:
-        st.subheader("Betting breakpoints")
+        st.subheader(f"Betting breakpoints · {S.count_mode}")
+        st.caption("Wagers use the count before the deal. Insurance uses its own count basis after visible cards are dealt.")
         st.caption("Enter the minimum count at which a new wager starts. It stays in effect until the next breakpoint. The first row at −10 covers all lower counts.")
         cc1,cc2=st.columns([2,3],vertical_alignment="bottom")
         cc1.number_input("Flat wager ($)",min_value=0.,max_value=1_000_000.,value=10.,step=1.,key="flat_value")
@@ -1209,7 +1353,14 @@ if __name__ == "__main__":
         st.subheader("Strategy preset")
         aa,bb=st.columns([3,2],vertical_alignment="bottom")
         aa.selectbox("Basic strategy",BASELINES,key="baseline")
-        bb.link_button("BJA basic strategy reference","https://www.blackjackapprenticeship.com/blackjack-strategy-charts/")
+        if S.baseline==BASELINES[2]:
+            bb.link_button("Single-deck strategy reference","https://blackjackcoach.net/basic-strategy/single-deck/")
+            if r.decks!=1:
+                st.warning("The single-deck chart is intended for one deck; using the deck-adjusted baseline for this game.")
+            else:
+                st.caption("Total-dependent single-deck chart, adjusted for soft 17, double-after-split and surrender. Unusual rules and restricted doubling are approximations.")
+        else:
+            bb.link_button("BJA basic strategy reference","https://www.blackjackapprenticeship.com/blackjack-strategy-charts/")
         if S.baseline==BASELINES[0]:
             st.caption("Uses the 2024 BJA H17/S17 charts, including DAS and late-surrender rules. The uploaded deviation preset is H17.")
         if (not r.h17 or r.procedure!=PROCEDURES[0]) and any(x.enabled for x in S.deviations):
@@ -1282,6 +1433,31 @@ if __name__ == "__main__":
         if cfg.rounds*r.hands_at_once>=1_000_000:
             st.caption("Large runs use bounded-memory statistics. Runtime still scales with the number of rounds and spots; very large runs can take many minutes or longer, especially on shared cloud hosting.")
         if config_error: st.error(config_error)
+        if cfg.baseline==BASELINES[0]:
+            with st.expander("Compare BJA strategies",expanded=True):
+                st.caption(f"Same shuffled shoes, rules and {cfg.count_mode.lower()} wager schedule. Basic excludes insurance and all overrides. Full uses {sum(d.enabled for d in cfg.deviations)} enabled thresholds, imported overrides and your insurance setting. Both finish the last shoe.")
+                if st.button("Compare EV/hour",disabled=config_error is not None):
+                    bar=st.progress(0.)
+                    try:
+                        S.comparison=(config_json,compare_bja(r,cfg,bar.progress))
+                    finally:
+                        bar.empty()
+                if "comparison" in S:
+                    signature,z=S.comparison
+                    if signature!=config_json:
+                        st.warning("Settings changed. Run the comparison again.")
+                    else:
+                        left,mid,right=st.columns(3)
+                        left.metric("Basic only",money(z["basic"]))
+                        mid.metric("Basic + configured insurance",money(z["insured"]))
+                        right.metric("Full strategy",money(z["full"]))
+                        st.markdown(f"**Full minus basic: {z['delta']:+,.2f} USD/hour** · Insurance alone: {z['insured']-z['basic']:+,.2f} · Playing changes with insurance: {z['full']-z['insured']:+,.2f}")
+                        if z["ci"] is not None:
+                            lo,hi=z["ci"]
+                            st.caption(f"Approximate 95% paired interval for full minus basic: {money(lo)} to {money(hi)} per hour." + (" The difference is inconclusive." if lo<=0<=hi else ""))
+                        else: st.caption("Too few shoes to estimate uncertainty reliably.")
+                        st.caption(f"{z['shoes']:,} matched shoes · Basic: {z['basic_n']:,} rounds · Full: {z['full_n']:,} rounds. Different plays can change how many rounds fit in each shoe.")
+                        if z["voids"]: st.warning(f"{z['voids']:,} void rounds across both strategies from shoe exhaustion.")
         if st.button("Run simulation",type="primary",width="stretch",disabled=config_error is not None):
             S.pop("last_result",None)
             bar=st.progress(0.,text="Simulating shoes...")
